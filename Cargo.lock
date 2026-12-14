@@ -75,6 +75,7 @@ dependencies = [
  "habilis-network-chunks",
  "habilis-network-iroh-transport-util",
  "habilis-network-iroh-webrtc-transport",
+ "libc",
  "nfsserve",
  "notify",
  "rand 0.9.4",

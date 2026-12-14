@@ -37,6 +37,8 @@ pub(crate) async fn serve(
     password: Option<&str>,
     json: bool,
 ) -> Result<()> {
+    // From the first line: a signal during the mesh join must still end in a leave.
+    let mut stopped = super::stop::listen().context("listening for signals")?;
     let root = dir
         .canonicalize()
         .with_context(|| format!("resolving {}", dir.display()))?;
@@ -174,7 +176,7 @@ pub(crate) async fn serve(
             let mut updates = tree.subscribe();
             loop {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
+                    _ = &mut stopped => break,
                     update = updates.recv() => match update {
                         // A lagged watcher has missed frames but the tree is
                         // still readable, so recompute rather than give up.
@@ -198,7 +200,7 @@ pub(crate) async fn serve(
                         }
                         Err(RecvError::Closed) => {
                             // The watcher is gone; the share still serves.
-                            let _ = tokio::signal::ctrl_c().await;
+                            let _ = (&mut stopped).await;
                             break;
                         }
                     },
@@ -206,7 +208,7 @@ pub(crate) async fn serve(
             }
         }
         None => {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = stopped.await;
         }
     }
     if let Some(mesh) = share_mesh {

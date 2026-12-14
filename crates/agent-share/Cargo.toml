@@ -34,6 +34,10 @@ path = "src/lib.rs"
 name = "agent-share"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+# Only to read the parent's `SIGHUP` action, so that `nohup` still works.
+libc = "0.2"
+
 [dependencies]
 # The wire format, shared verbatim with the browser client. Anything both
 # ends must agree on lives there, not here.

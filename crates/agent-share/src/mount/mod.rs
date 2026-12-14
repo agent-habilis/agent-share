@@ -32,6 +32,7 @@ mod produce;
 mod scan;
 mod source;
 mod sources;
+mod stop;
 mod webrtc;
 
 /// Re-exports for the integration tests; see `crate::test_support`.
