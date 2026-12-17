@@ -64,7 +64,15 @@ mod tests {
     fn a_pinned_endpoint_is_offered_our_relay() {
         let ladder = pinned_ladder();
         let ours = ladder.first().expect("the pinned ladder has rungs").clone();
-        assert_eq!(ours.host_str(), Some("relay.agent-habilis.com"));
+        assert_eq!(
+            ours.as_str(),
+            habilis_network::RENDEZVOUS_RELAY_LADDER[0]
+                .url()
+                .parse::<habilis_network::iroh::RelayUrl>()
+                .expect("a rung of the ladder is a relay URL")
+                .as_str(),
+            "rung 0 is the first rung of the ladder of habilis-network"
+        );
 
         let mut offered = relay_mode(&RelayChoice::Pinned)
             .relay_map()

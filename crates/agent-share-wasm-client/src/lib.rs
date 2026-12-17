@@ -85,6 +85,8 @@ struct MeshEndpoint {
     /// Bound by the engine with the admission hook the mesh enforces its
     /// direct-peer cap on; the endpoint and its handle are read back from it.
     shared: habilis_network::runtime::InjectedEndpoint,
+    /// The handle that `shared` was bound with: the signal handler answers on its hub.
+    webrtc: WebRtcHandle,
 }
 
 /// Cached ICE remote candidate for one peer endpoint id.
@@ -713,7 +715,10 @@ impl ShareClient {
         // so it must never turn a working share into a failed connect — and,
         // since it is additive, it runs in the background instead of holding
         // the connect (its relay work cost real time on the critical path).
-        let shared = client.mesh_endpoint.take().map(|mesh| mesh.shared);
+        let shared = client
+            .mesh_endpoint
+            .take()
+            .map(|mesh| (mesh.shared, mesh.webrtc));
         // Parsed eagerly so a malformed card from JS still fails the connect.
         // The transport label is already final: every mount settles its path
         // before `connect` resolves.
@@ -737,15 +742,16 @@ impl ShareClient {
             MOUNT_ALPN.to_vec(),
             produce::MountHandler::new(client.seeder.clone(), auth),
         );
-        if let Some(shared) = shared.as_ref() {
+        if let Some((shared, webrtc)) = shared.as_ref() {
             protocols = protocols.protocol(
                 WEBRTC_SIGNAL_ALPN.to_vec(),
-                produce::SignalHandler::new(shared.endpoint().id(), shared.webrtc().transport()),
+                produce::SignalHandler::new(shared.endpoint().id(), webrtc.transport()),
             );
         }
         let mesh_slot = Rc::clone(&client.mesh);
         let last_tree = Rc::clone(&client.last_tree);
         wasm_bindgen_futures::spawn_local(async move {
+            let shared = shared.map(|(shared, _)| shared);
             match mesh::MeshPeer::join_share(resolved_mesh, shared, protocols, card).await {
                 Ok(peer) => {
                     let peer = Rc::new(peer);
@@ -4163,7 +4169,7 @@ async fn connect_via_seeder(
             let mesh_hub = BrowserHubTransport::new(local);
             let mesh_handle = WebRtcHandle::new(Arc::clone(&mesh_hub));
             let mesh_shared =
-                mesh::bind_shared(&ticket.lookups, key, mesh_handle, Vec::new()).await?;
+                mesh::bind_shared(&ticket.lookups, key, mesh_handle.clone(), Vec::new()).await?;
             let endpoint = mesh_shared.endpoint().clone();
             let mount_key = SecretKey::generate();
             let mount_local = mount_key.public();
@@ -5317,7 +5323,12 @@ async fn connect_webrtc(
     // `peers_direct` unions the two so the count stays honest.
     let mesh_hub = BrowserHubTransport::new(local);
     let mesh_handle = WebRtcHandle::new(Arc::clone(&mesh_hub));
-    let signal_bind = mesh::bind_shared(&ticket.lookups, key.clone(), mesh_handle, Vec::new());
+    let signal_bind = mesh::bind_shared(
+        &ticket.lookups,
+        key.clone(),
+        mesh_handle.clone(),
+        Vec::new(),
+    );
 
     let hub = BrowserHubTransport::new(local);
     let handle = WebRtcHandle::new(Arc::clone(&hub));
@@ -5394,6 +5405,7 @@ async fn connect_webrtc(
                 // gossip over, with its own hub.
                 Some(MeshEndpoint {
                     shared: mesh_shared,
+                    webrtc: mesh_handle,
                 }),
                 endpoint,
             );
@@ -5705,7 +5717,15 @@ mod tests {
     fn a_pinned_endpoint_is_offered_our_relay() {
         let ladder = pinned_ladder();
         let ours = ladder.first().expect("the pinned ladder has rungs").clone();
-        assert_eq!(ours.host_str(), Some("relay.agent-habilis.com"));
+        assert_eq!(
+            ours.as_str(),
+            habilis_network::RENDEZVOUS_RELAY_LADDER[0]
+                .url()
+                .parse::<habilis_network::iroh::RelayUrl>()
+                .expect("a rung of the ladder is a relay URL")
+                .as_str(),
+            "rung 0 is the first rung of the ladder of habilis-network"
+        );
 
         let choice = agent_share_proto::lookup::LookupOpts::public_preset().relay;
         let mut offered = relay_mode(&choice).relay_map().urls::<Vec<_>>();

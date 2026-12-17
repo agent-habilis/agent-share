@@ -466,9 +466,9 @@ pub(super) async fn consumer_endpoint(
     let mut key_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut key_bytes);
     let key = habilis_network::iroh::SecretKey::from_bytes(&key_bytes);
-    let shared = super::mesh::bind_shared(&ticket.lookups, key, Vec::new(), webrtc_only).await?;
+    let (shared, webrtc) =
+        super::mesh::bind_shared(&ticket.lookups, key, Vec::new(), webrtc_only).await?;
     let endpoint = shared.endpoint().clone();
-    let webrtc = shared.webrtc().clone();
     let book = address_book(&endpoint);
     add_peer_addr(&book, ticket.addr.clone());
     Ok((endpoint, webrtc, shared, book))

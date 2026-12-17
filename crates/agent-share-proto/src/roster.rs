@@ -2,10 +2,9 @@
 //! roster together.
 //!
 //! Two sources have to meet here, and they are keyed differently on purpose.
-//! The meta CRDT document is keyed by the **author key** (lowercase hex),
-//! because the engine's per-peer write gate only lets a key write under its
-//! own slot. A nickname is a label that two keys can share, so it no longer
-//! names a slot. The roster of who is actually present is keyed by author key
+//! The meta view is keyed by the **author key** (lowercase hex), because each
+//! key writes only its own signed slice. A nickname is a label that two keys can share, so it no
+//! longer names a slot. The roster of who is actually present is keyed by author key
 //! too. But a *card* identifies its peer by **endpoint id**, which is what a
 //! mount session can be addressed by.
 //!
@@ -24,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::client::PeerCard;
 
-/// One `/peers/<key>/card` entry, with the author key it was published under.
+/// One `<key>/card` entry, with the author key it was published under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaEntry {
     /// The author key (lowercase hex) the document keys this card by. New per
@@ -34,7 +33,8 @@ pub struct MetaEntry {
     pub card: PeerCard,
 }
 
-/// Read every `/peers/<key>/card` out of a meta document.
+/// Read the card of each author out of the meta view, where each author's own slice sits under its
+/// key.
 ///
 /// Tolerant on purpose, and each tolerance costs exactly one peer rather than
 /// the roster: an entry with no card yet (a peer that joined but has not
@@ -43,7 +43,7 @@ pub struct MetaEntry {
 /// departing peer writes over its own entry) are all skipped.
 #[must_use]
 pub fn entries_from_meta(doc: &serde_json::Value) -> Vec<MetaEntry> {
-    let Some(peers) = doc.get("peers").and_then(serde_json::Value::as_object) else {
+    let Some(peers) = doc.as_object() else {
         return Vec::new();
     };
     peers
@@ -173,11 +173,11 @@ mod tests {
     }
 
     fn meta(entries: &[(&str, serde_json::Value)]) -> serde_json::Value {
-        let peers: serde_json::Map<String, serde_json::Value> = entries
+        let view: serde_json::Map<String, serde_json::Value> = entries
             .iter()
             .map(|(key, body)| ((*key).to_owned(), body.clone()))
             .collect();
-        serde_json::json!({ "peers": peers })
+        serde_json::Value::Object(view)
     }
 
     /// The author key is the join key, so it has to survive the parse. The
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn a_document_with_no_peers_yields_nothing() {
         assert!(entries_from_meta(&serde_json::json!({})).is_empty());
-        assert!(entries_from_meta(&serde_json::json!({ "peers": 7 })).is_empty());
+        assert!(entries_from_meta(&serde_json::json!(7)).is_empty());
     }
 
     /// The fix, stated directly: presence comes from the roster, so a card

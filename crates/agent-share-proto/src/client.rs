@@ -1,7 +1,7 @@
 //! Share peer identity published on the mesh **meta** channel.
 //!
 //! All mesh/app metadata a peer wants others to see goes under
-//! `/peers/<nick>/card` via `broadcast_state_merge(Channel::Meta)`. Session-local
+//! `/peers/<key>/card` via `broadcast_state_merge(Channel::Meta)`. Session-local
 //! UI state (mount progress, ICE observations, wall-clock connected-for) stays
 //! out of the card.
 //!
@@ -45,7 +45,7 @@ pub const CARD_SERVING: &str = "serving";
 /// Card key for [`PeerCard::holding`].
 pub const CARD_HOLDING: &str = "holding";
 
-/// Structured identity written to `/peers/<nick>/card`.
+/// Structured identity written to `/peers/<key>/card`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCard {
     pub endpoint: String,
@@ -162,7 +162,7 @@ impl PeerCard {
     }
 
     /// JSON object for the `card` field of a meta merge
-    /// (`{"peers":{nick:{"card": …}}}`).
+    /// (`{"card": …}`).
     #[must_use]
     pub fn to_card_value(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();

@@ -441,7 +441,7 @@ pub(super) async fn bind(
     rand::rng().fill_bytes(&mut key_bytes);
     let key = SecretKey::from_bytes(&key_bytes);
     // The producer never clears IP: it is the peer everyone else dials.
-    let shared = super::mesh::bind_shared(
+    let (shared, webrtc) = super::mesh::bind_shared(
         &lookups,
         key,
         vec![MOUNT_ALPN.to_vec(), WEBRTC_SIGNAL_ALPN.to_vec()],
@@ -449,7 +449,6 @@ pub(super) async fn bind(
     )
     .await?;
     let endpoint = shared.endpoint().clone();
-    let webrtc = shared.webrtc().clone();
     debug_assert_eq!(
         endpoint.id(),
         webrtc.transport().local_id(),
