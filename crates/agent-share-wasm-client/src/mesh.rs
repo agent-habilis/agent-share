@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_share_proto::PeerCard;
 use agent_share_proto::card_retry::CardRetry;
+use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
 use agent_share_proto::roster::{MetaEntry, Roster, entries_from_meta};
@@ -55,6 +56,8 @@ pub(crate) struct CardParts {
     pub runtime: String,
     pub transport: String,
     pub role: Option<String>,
+    /// See `PeerCard::mount`. Set by the connect path, never by JS.
+    pub mount: Option<String>,
 }
 
 impl CardParts {
@@ -66,6 +69,7 @@ impl CardParts {
             self.transport,
             self.role,
         )
+        .with_mount(self.mount)
     }
 }
 
@@ -113,6 +117,7 @@ pub(crate) fn default_card_parts(
         runtime: "browser".to_owned(),
         transport: default_transport.to_owned(),
         role: default_role,
+        mount: None,
     }
 }
 
@@ -147,6 +152,7 @@ pub(crate) fn parse_card_parts(
         runtime,
         transport,
         role,
+        mount: None,
     })
 }
 
@@ -662,7 +668,8 @@ impl MeshPeer {
     /// Peers we hold a live `WebRTC` data channel with. Excludes self.
     #[wasm_bindgen(getter)]
     pub fn peers_direct(&self) -> u32 {
-        u32::try_from(self.hub.session_count()).unwrap_or(u32::MAX)
+        let sessions = self.hub.live_peer_ids().map(|id| id.to_string());
+        u32::try_from(distinct_peers(sessions, &self.all_cards()).len()).unwrap_or(u32::MAX)
     }
 
     /// The direct-session ceiling this peer negotiates up to.
@@ -829,10 +836,8 @@ async fn spawn_peer_inner(
         .with_protocols(protocols)
         .transports(transports)
         .live_count(live.clone());
-    // Share the mount's endpoint when there is one, so this tab has a single
-    // identity and a single hub. That is what lets the mount session show up
-    // in `peers_direct` immediately, instead of the count sitting at 0 while
-    // files are visibly loading.
+    // Join on the caller's endpoint when there is one, so the caller's signal
+    // handler and the mesh answer on the same hub.
     if let Some(injected) = injected {
         params = params.endpoint(injected);
     }

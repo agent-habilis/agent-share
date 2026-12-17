@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use agent_share_proto::PeerCard;
 use agent_share_proto::card_retry::CardRetry;
+use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
 use agent_share_proto::roster::{Roster, entries_from_meta};
@@ -237,6 +238,14 @@ fn cards_from_book(book: &CardBook) -> Vec<PeerCard> {
         .ok()
         .map(|book| book.present())
         .unwrap_or_default()
+}
+
+/// Peers we hold a data channel with. A browser tab can hold two sessions.
+fn direct_peers(webrtc: &WebRtcHandle, book: &CardBook) -> usize {
+    let cards = book.lock().ok().map(|book| book.all()).unwrap_or_default();
+    let transport = webrtc.transport();
+    let sessions = transport.live_peer_ids().map(|id| id.to_string());
+    distinct_peers(sessions, &cards).len()
 }
 
 /// Describe the *other* peers by role, for the `Peers` status line.
@@ -591,7 +600,7 @@ impl ShareMesh {
                         .unwrap_or_default();
                     tracing::info!(
                         gossip = live.load(Ordering::Relaxed).saturating_sub(1),
-                        direct = webrtc.transport().session_count(),
+                        direct = direct_peers(&webrtc, &book),
                         roster = present,
                         ghosts = held.saturating_sub(present),
                         card_writes = card_writes.attempts(),
@@ -605,7 +614,7 @@ impl ShareMesh {
                 // `live` counts self; the header elsewhere says "on gossip", so
                 // report other peers to match what a user would count.
                 let gossip = live.load(Ordering::Relaxed).saturating_sub(1);
-                let direct = webrtc.transport().session_count();
+                let direct = direct_peers(&webrtc, &book);
                 let now = (gossip, direct);
                 if last == Some(now) {
                     continue;
@@ -900,8 +909,12 @@ mod tests {
 
     use agent_share_proto::PeerCard;
     use agent_share_proto::roster::{Roster, entries_from_meta};
+    use habilis_network::iroh::{EndpointId, SecretKey};
+    use habilis_network_iroh_webrtc_transport::{
+        IceConfig, WebRtcHandle, WebRtcTransport, answer_with, offer_with,
+    };
 
-    use super::{Role, cards_from_book, roles_suffix};
+    use super::{CardBook, Role, cards_from_book, direct_peers, roles_suffix};
 
     /// How long a roster may take to converge before a test calls it stuck.
     ///
@@ -957,6 +970,49 @@ mod tests {
             entries_from_meta(doc),
             present.iter().map(|name| (*name).to_owned()).collect(),
         )
+    }
+
+    /// A real data channel between `acceptor` and a new peer, held by both ends.
+    async fn channel_to(acceptor: (&WebRtcHandle, EndpointId)) -> (EndpointId, WebRtcHandle) {
+        let key = SecretKey::generate().public();
+        let dialer = WebRtcHandle::new(WebRtcTransport::new(key));
+        let ice = IceConfig::host_only();
+        let deadline = std::time::Duration::from_secs(20);
+        let (offering, offer) = offer_with(key, &ice).await.expect("offer");
+        let (answering, answer) = answer_with(acceptor.1, &offer, &ice).await.expect("answer");
+        let (answered, offered) = tokio::join!(
+            answering.complete(deadline),
+            offering.complete(&answer, deadline)
+        );
+        acceptor
+            .0
+            .attach(key, answered.expect("answered"))
+            .expect("attach the dialer");
+        dialer
+            .attach(acceptor.1, offered.expect("offered"))
+            .expect("attach the acceptor");
+        (key, dialer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tab_with_two_data_channels_is_one_direct_peer() {
+        let own = SecretKey::generate().public();
+        let webrtc = WebRtcHandle::new(WebRtcTransport::new(own));
+        let (mesh, _mesh_side) = Box::pin(channel_to((&webrtc, own))).await;
+        let (mount, _mount_side) = Box::pin(channel_to((&webrtc, own))).await;
+        let tab = PeerCard::new(
+            mesh.to_string(),
+            "0.1.0",
+            "rust",
+            "unicast",
+            Some(Role::Consumer.as_card_str().to_owned()),
+        )
+        .with_mount(Some(mount.to_string()));
+        let doc = meta_with(&[("tab", tab.to_card_value())]);
+        let book: CardBook = std::sync::Arc::new(std::sync::Mutex::new(roster(&doc, &["tab"])));
+
+        assert_eq!(webrtc.session_count(), 2);
+        assert_eq!(direct_peers(&webrtc, &book), 1);
     }
 
     #[test]
@@ -1120,7 +1176,7 @@ mod tests {
 
         let mut key_bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut key_bytes);
-        let key = habilis_network::iroh::SecretKey::from_bytes(&key_bytes);
+        let key = SecretKey::from_bytes(&key_bytes);
         let (shared, _webrtc) = super::bind_shared(lookups, key, Vec::new(), false)
             .await
             .expect("bind endpoint");

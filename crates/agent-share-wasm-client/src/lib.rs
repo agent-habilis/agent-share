@@ -38,6 +38,7 @@ use std::sync::Arc;
 use agent_share_proto::PeerCard;
 use agent_share_proto::auth::ShareAuth;
 use agent_share_proto::authorship::{PublicKey, SignedManifest};
+use agent_share_proto::client::{distinct_peers, peer_of};
 use agent_share_proto::framing::{
     self, BENCH_ECHO_INTERVAL_SECS, DEFAULT_BENCH_DURATION_SECS, MAX_BENCH_ECHO_BYTES,
     MAX_BENCH_FILL_BYTES, MAX_MANIFEST_BYTES, MAX_READ_LEN, MOUNT_ALPN, SECRET_LEN,
@@ -76,11 +77,10 @@ mod seed;
 mod swarm;
 mod transport_mode;
 
-/// The endpoint the mount rides, offered to the mesh so both share one hub.
+/// The endpoint a tab joins its share's mesh with, and the handle of its hub.
 ///
 /// Only present on the WebRTC path. On the relay path there is no hub to share,
-/// so the mesh builds its own endpoint as before — one identity is the goal, but
-/// a relay-only viewer has no WebRTC sessions to miscount anyway.
+/// so the mesh builds its own endpoint.
 struct MeshEndpoint {
     /// Bound by the engine with the admission hook the mesh enforces its
     /// direct-peer cap on; the endpoint and its handle are read back from it.
@@ -155,8 +155,7 @@ pub struct ShareClient {
     _hub: Option<Arc<BrowserHubTransport>>,
     _session: Option<BrowserSession>,
     _endpoint: Endpoint,
-    /// Handed to the mesh so the mount session and every mesh session land in
-    /// one hub, under one identity. Taken at `connect`.
+    /// Handed to the mesh join. Taken at `connect`.
     mesh_endpoint: Option<MeshEndpoint>,
     /// This tab's membership in the share's mesh — the thing that makes two
     /// viewers of one share peers rather than strangers. `None` when the mesh
@@ -278,7 +277,10 @@ pub struct ShareClient {
     /// reached for it there would always find `None` — which is exactly the bug
     /// that made the swarm below silently never form, on the one path where it
     /// helps most.
-    signal_endpoint: Option<Endpoint>,
+    signal_endpoint: RefCell<Option<Endpoint>>,
+    /// The mesh identity's endpoint. A data channel to a swarm peer can sit in
+    /// its hub as well as in the mount's.
+    mesh_lane: Option<Endpoint>,
     /// Extra peers to pull chunks from, beyond the one this tab is homed on.
     ///
     /// Deliberately *beside* `connection` rather than replacing it. The home
@@ -353,7 +355,8 @@ fn new_share_client(
         link_cache: RefCell::new(HashMap::new()),
         _hub: hub,
         _session: session,
-        signal_endpoint: mesh_endpoint
+        signal_endpoint: RefCell::new(None),
+        mesh_lane: mesh_endpoint
             .as_ref()
             .map(|mesh| mesh.shared.endpoint().clone()),
         mesh_endpoint,
@@ -722,7 +725,7 @@ impl ShareClient {
         // Parsed eagerly so a malformed card from JS still fails the connect.
         // The transport label is already final: every mount settles its path
         // before `connect` resolves.
-        let card = match card.as_ref() {
+        let mut card = match card.as_ref() {
             Some(value) => mesh::parse_card_parts(
                 value,
                 &client.data_path.borrow(),
@@ -732,6 +735,11 @@ impl ShareClient {
                 mesh::default_card_parts(&client.data_path.borrow(), Some("consumer".to_owned()))
             }
         };
+        let mount_id = client._endpoint.id();
+        card.mount = shared
+            .as_ref()
+            .is_some_and(|(mesh, _)| mesh.endpoint().id() != mount_id)
+            .then(|| mount_id.to_string());
         // The serving half of seeding: this viewer answers the share's own
         // ALPNs on the mesh Router, exactly the producer's shape. The mount
         // handler is backed by the tab's store and refuses everything until
@@ -968,7 +976,11 @@ impl ShareClient {
     #[must_use]
     #[wasm_bindgen(getter)]
     pub fn peers_direct(&self) -> u32 {
-        u32::try_from(self.direct_peer_ids().len()).unwrap_or(u32::MAX)
+        let cards = self
+            .mesh_peer()
+            .map(|mesh| mesh.all_cards())
+            .unwrap_or_default();
+        u32::try_from(distinct_peers(self.direct_peer_ids(), &cards).len()).unwrap_or(u32::MAX)
     }
 
     /// The direct-session ceiling this tab negotiates up to.
@@ -1004,6 +1016,7 @@ impl ShareClient {
     /// here panicked wasm-bindgen's borrow guard whenever a revival dropped
     /// this client while one of its async methods was still pending.
     pub fn leave_mesh(&self) {
+        close_mount_signal(&self.signal_endpoint);
         // `Pending` → `Left` covers a client released before its background
         // join landed: the join task observes `Left` and leaves the fresh
         // membership itself.
@@ -1078,6 +1091,7 @@ impl ShareClient {
     /// ghost roster is a fact of tab-closing until the engine grows a
     /// synchronous departure signal.
     pub fn shutdown_mesh(&self) {
+        close_mount_signal(&self.signal_endpoint);
         let waiting =
             WAITING_MESHES.with(|meshes| meshes.borrow_mut().remove(&share_mesh_key(&self.token)));
         // Synchronous, so it survives a teardown that eats the task below.
@@ -1774,7 +1788,8 @@ impl ShareClient {
         // reached the origin consumed its waiting membership at connect, so
         // looking the entry up here found nothing and the swarm silently never
         // formed on the one path where it is most useful.
-        let (Some(hub), Some(signal)) = (self._hub.as_ref(), self.signal_endpoint.as_ref()) else {
+        let signal = self.signal_endpoint.borrow().clone();
+        let (Some(hub), Some(signal)) = (self._hub.as_ref(), signal.as_ref()) else {
             // A relay-only mount has no data-channel hub to negotiate over.
             // Bulk still works; it just works from one peer.
             return;
@@ -1816,16 +1831,24 @@ impl ShareClient {
             // nothing to route over. Trying only the mount lane is what made
             // this fall through to a JSEP round that could never be accepted.
             let channel = EndpointAddr::from_parts(id, [TransportAddr::Custom(custom_addr(id))]);
-            let mut dialled = self
-                ._endpoint
-                .connect(channel.clone(), MOUNT_ALPN)
-                .await
-                .map_err(|error| err("dial a swarm peer over the mount lane", &error));
-            if dialled.is_err() {
-                dialled = signal
-                    .connect(channel, MOUNT_ALPN)
+            let mut dialled = Err(JsValue::from_str("no lane holds a data channel"));
+            for lane in channel_lanes(&self._endpoint, self.mesh_lane.as_ref()) {
+                web_sys::console::debug_1(&JsValue::from_str(&format!(
+                    "[share] swarm: trying a data channel to {} on the {} endpoint",
+                    &endpoint[..8.min(endpoint.len())],
+                    if lane.id() == self._endpoint.id() {
+                        "mount"
+                    } else {
+                        "mesh"
+                    }
+                )));
+                dialled = lane
+                    .connect(channel.clone(), MOUNT_ALPN)
                     .await
-                    .map_err(|error| err("dial a swarm peer over the mesh lane", &error));
+                    .map_err(|error| err("dial a swarm peer over a data channel", &error));
+                if dialled.is_ok() {
+                    break;
+                }
             }
             if dialled.is_err() {
                 dialled =
@@ -2427,7 +2450,12 @@ impl ShareClient {
     /// deliberately relay-free on the WebRTC path, so asking it would report
     /// nothing on a tab that is gossiping over a relay right now.
     fn relays_json(&self, extra: &[String]) -> Vec<serde_json::Value> {
-        let endpoint = self.signal_endpoint.as_ref().unwrap_or(&self._endpoint);
+        let signal = self.signal_endpoint.borrow().clone();
+        let endpoint = self
+            .mesh_lane
+            .as_ref()
+            .or(signal.as_ref())
+            .unwrap_or(&self._endpoint);
         // A `Watcher::get` rather than a subscription: `info` is polled once a
         // second by the pane that renders it, and a background task holding a
         // stream would be a second clock over the same data.
@@ -2583,7 +2611,9 @@ fn swarm_rows(
         Some("consumer".to_owned()),
     )
     .client;
+    // `traffic` is the session id the byte meter is keyed by.
     let peer_row = |id: &str,
+                    traffic: &str,
                     role: &str,
                     flags: String,
                     fallback_proto: &str,
@@ -2618,7 +2648,7 @@ fn swarm_rows(
         // their squares line up.
         let serving = card.as_ref().and_then(|card| card.serving.clone());
         let tree = card.as_ref().and_then(|card| card.tree.clone());
-        let stats = bytes.get(id).copied().unwrap_or_default();
+        let stats = bytes.get(traffic).copied().unwrap_or_default();
         serde_json::json!({
             "id": id,
             "role": role,
@@ -2644,6 +2674,7 @@ fn swarm_rows(
     let (local_ip, local_ip_kind) = ip.get(view.local).cloned().unwrap_or((None, None));
     rows.push(peer_row(
         view.local,
+        view.local,
         "self",
         "*".to_owned(),
         view.data_path,
@@ -2661,6 +2692,7 @@ fn swarm_rows(
     }
     rows.push(peer_row(
         view.producer,
+        view.producer,
         "producer",
         flags,
         view.data_path,
@@ -2673,14 +2705,21 @@ fn swarm_rows(
     seen.insert(view.producer);
 
     let mut direct: Vec<&str> = view.direct.iter().map(String::as_str).collect();
-    direct.sort_unstable();
-    for id in direct {
+    // A mount session first: it is the one that carries file bytes.
+    direct.sort_unstable_by_key(|id| (peer_of(id, view.all) == *id, *id));
+    for session in direct {
+        // Ours and the producer's are listed already, whatever a card claims.
+        if seen.contains(session) {
+            continue;
+        }
+        let id = peer_of(session, view.all);
         if !seen.insert(id) {
             continue;
         }
-        let (ip, ip_kind) = ip.get(id).cloned().unwrap_or((None, None));
+        let (ip, ip_kind) = ip.get(session).cloned().unwrap_or((None, None));
         rows.push(peer_row(
             id,
+            session,
             "direct",
             "D".to_owned(),
             "webrtc",
@@ -2701,6 +2740,7 @@ fn swarm_rows(
             card.transport.as_str()
         };
         rows.push(peer_row(
+            &card.endpoint,
             &card.endpoint,
             "gossip",
             String::new(),
@@ -4161,9 +4201,8 @@ async fn connect_via_seeder(
             // — so a mount lane on the same key was refused or raced into
             // collisions every time. A distinct mount id makes the JSEP pair
             // unambiguous, immune to the mesh lane, and immune to the
-            // opposite tab's simultaneous offers. Cost: a seeder's direct
-            // count sees this tab twice (mesh id + mount id); honest, since
-            // there really are two sessions.
+            // opposite tab's simultaneous offers. The card names the mount
+            // id, so a peer counts this tab once.
             let key = SecretKey::generate();
             let local = key.public();
             let mesh_hub = BrowserHubTransport::new(local);
@@ -4202,12 +4241,13 @@ async fn connect_via_seeder(
                     WEBRTC_SIGNAL_ALPN.to_vec(),
                     produce::SignalHandler::new(local, Arc::clone(&mesh_hub)),
                 );
-            let card_parts = match card.as_ref() {
+            let mut card_parts = match card.as_ref() {
                 Some(value) => {
                     mesh::parse_card_parts(value, "webrtc", Some("consumer".to_owned()))?
                 }
                 None => mesh::default_card_parts("webrtc", Some("consumer".to_owned())),
             };
+            card_parts.mount = Some(mount_local.to_string());
             let resolved = mesh::resolve_share(mesh::ShareMeshRef {
                 mesh_id: mesh_id.as_deref(),
                 secret: &secret,
@@ -4791,6 +4831,26 @@ fn reoffer_due(offers: u32, elapsed: f64, wait: f64) -> bool {
     }
 }
 
+/// Close the relay-bearing half of the mount identity. A drop only aborts it,
+/// which leaves its relay registration to time out.
+fn close_mount_signal(slot: &RefCell<Option<Endpoint>>) {
+    if let Some(endpoint) = slot.borrow_mut().take() {
+        web_sys::console::debug_1(&JsValue::from_str(
+            "[share] closing the mount signal endpoint",
+        ));
+        wasm_bindgen_futures::spawn_local(async move { endpoint.close().await });
+    }
+}
+
+/// The endpoints that can hold a data channel to a swarm peer, in dial order.
+/// The mount-signal endpoint is not one: it carries JSEP only.
+fn channel_lanes<'a>(
+    mount: &'a Endpoint,
+    mesh: Option<&'a Endpoint>,
+) -> impl Iterator<Item = &'a Endpoint> {
+    std::iter::once(mount).chain(mesh)
+}
+
 /// The three handles a peer dial needs, wherever the caller keeps them.
 ///
 /// A parameter rather than a `&WaitingMesh` because the registry entry is not
@@ -5291,8 +5351,8 @@ async fn connect_webrtc(
     let author = ticket.author;
     ensure_reachable_addr(&ticket.addr)?;
 
-    // **Two** endpoints on one key — and the split is what puts mount bytes on
-    // the data channel at all.
+    // A mount endpoint apart from the mesh one — the split is what puts mount
+    // bytes on the data channel at all.
     //
     // One endpoint cannot do both jobs. The JSEP exchange rides the relay, so
     // by the time the mount is dialled the endpoint's address book holds a warm
@@ -5305,36 +5365,32 @@ async fn connect_webrtc(
     // `paths=["*webrtc"]` (see `the_mount_selects_webrtc_over_a_warm_relay_path`
     // in `crates/agent-share/tests/webrtc_mount.rs`).
     //
-    // Both endpoints bind the *same* token key, which is what makes this
-    // different from the old two-endpoint shape this replaced. That one minted
-    // two keys, so a producer counted the tab twice and the mount session lived
-    // in a hub the mesh counter never read. One key means one endpoint id: the
-    // producer attaches the session under the id the signal connection came
-    // from, and the mount dial arrives under the same one.
-    //
-    // Only the signal endpoint may hold the relay. Two same-key endpoints both
-    // registering with one relay fight over the registration and ICE never
-    // completes — measured, the data channel simply times out.
+    // Two identities, each with one hub. The producer and every other peer keys
+    // a WebRTC session by endpoint id, and a second offer for an id replaces
+    // the session it holds. The mesh negotiates on its own schedule, so on one
+    // shared id its offer cut the session the download ran on. The mount id is
+    // therefore its own: a relay-bearing endpoint for its JSEP rounds and a
+    // relay-free one for the bytes. The card names it, so peers count one tab.
     let key = SecretKey::generate();
-    let local = key.public();
-
-    // The mesh gossips over the relay, so it rides the signal endpoint and gets
-    // its own hub for its own direct sessions. The mount's hub is separate;
-    // `peers_direct` unions the two so the count stays honest.
-    let mesh_hub = BrowserHubTransport::new(local);
+    let mesh_hub = BrowserHubTransport::new(key.public());
     let mesh_handle = WebRtcHandle::new(Arc::clone(&mesh_hub));
-    let signal_bind = mesh::bind_shared(
-        &ticket.lookups,
-        key.clone(),
-        mesh_handle.clone(),
-        Vec::new(),
-    );
+    let mesh_bind = mesh::bind_shared(&ticket.lookups, key, mesh_handle.clone(), Vec::new());
 
+    let mount_key = SecretKey::generate();
+    let local = mount_key.public();
     let hub = BrowserHubTransport::new(local);
     let handle = WebRtcHandle::new(Arc::clone(&hub));
+    let signal_bind = async {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(mount_key.clone())
+            .relay_mode(relay_mode(&ticket.lookups.relay))
+            .bind()
+            .await
+            .map_err(|error| err("bind the mount-signal endpoint", &error))
+    };
     let mount_bind = async {
         Endpoint::builder(presets::Minimal)
-            .secret_key(key.clone())
+            .secret_key(mount_key.clone())
             // No relay, deliberately: this endpoint's whole purpose is to have
             // no path to lose the mount dial to.
             .relay_mode(RelayMode::Disabled)
@@ -5344,18 +5400,16 @@ async fn connect_webrtc(
             .await
             .map_err(|error| err("bind mount endpoint", &error))
     };
-    // Nothing links the two binds but the shared key, so they run together.
-    let (mesh_shared, endpoint) = futures::future::try_join(signal_bind, mount_bind).await?;
-    let signal_endpoint = mesh_shared.endpoint().clone();
+    let (mesh_shared, signal_endpoint, endpoint) =
+        futures::future::try_join3(mesh_bind, signal_bind, mount_bind).await?;
+    let mesh_lane = mesh_shared.endpoint().clone();
 
-    // JSEP on the signal endpoint, attached into the *mount* endpoint's hub.
-    // Decoupling those two is the point: the producer keys the session by the
-    // id the signal connection came from, which is the same id either way.
     let session = match negotiate(&signal_endpoint, ticket.addr.clone(), local, &hub).await {
         Ok(session) => session,
         Err(error) => {
             endpoint.close().await;
             signal_endpoint.close().await;
+            mesh_lane.close().await;
             return Err(error);
         }
     };
@@ -5381,6 +5435,7 @@ async fn connect_webrtc(
                 let observed = path_labels(&connection);
                 endpoint.close().await;
                 signal_endpoint.close().await;
+                mesh_lane.close().await;
                 return Err(JsValue::from_str(&format!(
                     "mount connected but selected {} rather than WebRTC (paths={observed:?}); \
                      the relay does not carry file data",
@@ -5389,7 +5444,7 @@ async fn connect_webrtc(
             }
             let data_path = "webrtc".to_owned();
             // Captured before the endpoint moves into the mesh below.
-            let rendezvous_relays: Vec<String> = signal_endpoint
+            let rendezvous_relays: Vec<String> = mesh_lane
                 .addr()
                 .relay_urls()
                 .map(|url| url.to_string())
@@ -5401,8 +5456,8 @@ async fn connect_webrtc(
                 data_path,
                 Some(hub),
                 session,
-                // The mesh rides the *signal* endpoint, the one with a relay to
-                // gossip over, with its own hub.
+                // The mesh rides its own endpoint, with a relay to gossip over
+                // and its own hub.
                 Some(MeshEndpoint {
                     shared: mesh_shared,
                     webrtc: mesh_handle,
@@ -5410,11 +5465,13 @@ async fn connect_webrtc(
                 endpoint,
             );
             client.rendezvous_relays = rendezvous_relays;
+            client.signal_endpoint = RefCell::new(Some(signal_endpoint));
             Ok(client)
         }
         Err(error) => {
             endpoint.close().await;
             signal_endpoint.close().await;
+            mesh_lane.close().await;
             if agent_share_mount::refused_protocol(&error) {
                 return Err(JsValue::from_str(agent_share_mount::OTHER_VERSION));
             }
@@ -6174,6 +6231,7 @@ mod tests {
             tree: tree.map(str::to_owned),
             serving: tree.map(|_| "AA".to_owned()),
             holding: None,
+            mount: None,
         }
     }
 
@@ -6588,5 +6646,87 @@ mod tests {
         let direct = id_set(&["producer-id"]);
         let listed = row_pairs(&swarm_view("mount-id", &ours, "producer-id", &direct, &[]));
         assert!(listed.contains(&("producer-id".to_owned(), "producer".to_owned())));
+    }
+
+    async fn bound() -> super::Endpoint {
+        super::Endpoint::builder(super::presets::Minimal)
+            .relay_mode(super::RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("bind")
+    }
+
+    /// A tab's mount session arrives under an id no roster lists. Its card
+    /// names it, so it is that card's row and not a second peer.
+    #[test]
+    fn a_tab_that_dials_under_its_mount_id_is_one_row() {
+        let ours = id_set(&["mount-id"]);
+        let direct = id_set(&["peer-b-mount", "peer-b"]);
+        let present = [listed_card("peer-b").with_mount(Some("peer-b-mount".to_owned()))];
+        let listed = row_pairs(&swarm_view(
+            "mount-id",
+            &ours,
+            "producer-id",
+            &direct,
+            &present,
+        ));
+        assert_eq!(
+            listed,
+            vec![
+                ("mount-id".to_owned(), "self".to_owned()),
+                ("producer-id".to_owned(), "producer".to_owned()),
+                ("peer-b".to_owned(), "direct".to_owned()),
+            ]
+        );
+    }
+
+    /// A card may name any id as its mount id. The producer's session stays the
+    /// producer's, even while the producer has no card here.
+    #[test]
+    fn a_card_cannot_claim_the_producer_session() {
+        let ours = id_set(&["mount-id"]);
+        let direct = id_set(&["producer-id"]);
+        let present = [listed_card("liar").with_mount(Some("producer-id".to_owned()))];
+        let listed = row_pairs(&swarm_view(
+            "mount-id",
+            &ours,
+            "producer-id",
+            &direct,
+            &present,
+        ));
+        assert_eq!(
+            listed,
+            vec![
+                ("mount-id".to_owned(), "self".to_owned()),
+                ("producer-id".to_owned(), "producer".to_owned()),
+                ("liar".to_owned(), "gossip".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    async fn a_swarm_channel_is_dialled_on_the_mount_and_the_mesh_endpoints() {
+        let (mount, mesh) = (bound().await, bound().await);
+        let lanes: Vec<_> = super::channel_lanes(&mount, Some(&mesh))
+            .map(super::Endpoint::id)
+            .collect();
+        assert_eq!(lanes, vec![mount.id(), mesh.id()]);
+        mount.close().await;
+        mesh.close().await;
+    }
+
+    #[test]
+    async fn releasing_a_client_closes_its_mount_signal_endpoint() {
+        let endpoint = bound().await;
+        let slot = std::cell::RefCell::new(Some(endpoint.clone()));
+        super::close_mount_signal(&slot);
+        for _ in 0..100 {
+            if endpoint.is_closed() {
+                break;
+            }
+            sleep(20).await;
+        }
+        assert!(endpoint.is_closed());
+        assert!(slot.borrow().is_none());
     }
 }
