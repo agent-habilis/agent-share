@@ -2475,13 +2475,12 @@ impl ShareClient {
             .map(|mesh| {
                 mesh.hub()
                     .live_peer_ids()
-                    .into_iter()
                     .map(|id| id.to_string())
                     .collect()
             })
             .unwrap_or_default();
         if let Some(hub) = self._hub.as_ref() {
-            ids.extend(hub.live_peer_ids().into_iter().map(|id| id.to_string()));
+            ids.extend(hub.live_peer_ids().map(|id| id.to_string()));
         }
         ids
     }
