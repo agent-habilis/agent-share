@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_share_proto::PeerCard;
-use agent_share_proto::card_retry::CardRetry;
+use agent_share_proto::card_retry::{CardRefusal, CardRetry};
 use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
@@ -295,6 +295,10 @@ impl ShareMeshDriver {
             )));
             if matches!(error, SendError::State(SliceError::RateLimited)) {
                 self.retry.refused(n0_future::time::Instant::now());
+            } else if matches!(error, SendError::State(SliceError::TooManyAuthors { .. })) {
+                let _ = self.retry.unrecoverable(CardRefusal::TooManyAuthors);
+            } else if matches!(error, SendError::State(SliceError::GoneKey)) {
+                let _ = self.retry.unrecoverable(CardRefusal::GoneKey);
             }
         } else {
             self.retry.accepted();

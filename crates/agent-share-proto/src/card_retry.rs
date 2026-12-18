@@ -20,18 +20,40 @@ pub const CARD_RETRY: Duration = Duration::from_millis(1_200);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardRetry<T> {
     at: Option<T>,
+    warned: [bool; 2],
 }
 
 impl<T> Default for CardRetry<T> {
     fn default() -> Self {
-        Self { at: None }
+        Self {
+            at: None,
+            warned: [false; 2],
+        }
     }
+}
+
+/// A refusal of the card write that a new write cannot change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardRefusal {
+    /// The store of the engine holds the most authors it can, and ours is new.
+    TooManyAuthors,
+    /// Our key said goodbye. The engine refuses every write of that key.
+    GoneKey,
 }
 
 impl<T: Copy + Ord + Add<Duration, Output = T>> CardRetry<T> {
     /// The engine refused a write at `now`: write again after [`CARD_RETRY`].
     pub fn refused(&mut self, now: T) {
         self.at = Some(now + CARD_RETRY);
+    }
+
+    /// The engine refused a write for a reason that a retry cannot change.
+    /// Drop the retry. The next change of the card tries again. Returns
+    /// `true` the first time for each refusal: that one is for the log.
+    pub fn unrecoverable(&mut self, refusal: CardRefusal) -> bool {
+        self.at = None;
+        let seen = &mut self.warned[refusal as usize];
+        !std::mem::replace(seen, true)
     }
 
     /// The engine took a write: nothing is left to send.
@@ -110,5 +132,30 @@ mod tests {
         retry.accepted();
         assert_eq!(retry.deadline(), None);
         assert!(!retry.due(Ms(9_999)));
+    }
+
+    #[test]
+    fn a_full_author_store_drops_the_retry_and_is_logged_once() {
+        let mut retry = CardRetry::default();
+        retry.refused(Ms(0));
+        assert!(retry.unrecoverable(CardRefusal::TooManyAuthors));
+        assert_eq!(retry.deadline(), None, "a retry cannot help");
+        assert!(!retry.unrecoverable(CardRefusal::TooManyAuthors), "once");
+    }
+
+    #[test]
+    fn a_gone_key_drops_the_retry_and_is_logged_once() {
+        let mut retry = CardRetry::default();
+        retry.refused(Ms(0));
+        assert!(retry.unrecoverable(CardRefusal::GoneKey));
+        assert_eq!(retry.deadline(), None, "a retry cannot help");
+        assert!(!retry.unrecoverable(CardRefusal::GoneKey), "once");
+    }
+
+    #[test]
+    fn each_refusal_has_its_own_first_time() {
+        let mut retry = CardRetry::<Ms>::default();
+        assert!(retry.unrecoverable(CardRefusal::GoneKey));
+        assert!(retry.unrecoverable(CardRefusal::TooManyAuthors));
     }
 }

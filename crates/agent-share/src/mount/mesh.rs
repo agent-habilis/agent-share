@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_share_proto::PeerCard;
-use agent_share_proto::card_retry::CardRetry;
+use agent_share_proto::card_retry::{CardRefusal, CardRetry};
 use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
@@ -348,6 +348,14 @@ impl ShareDriver {
             if matches!(error, SendError::State(SliceError::RateLimited)) {
                 self.writes.refused.fetch_add(1, Ordering::Relaxed);
                 self.retry.refused(tokio::time::Instant::now());
+            } else if matches!(error, SendError::State(SliceError::TooManyAuthors { .. }))
+                && self.retry.unrecoverable(CardRefusal::TooManyAuthors)
+            {
+                tracing::warn!(%error, "share mesh is full: the card is not published");
+            } else if matches!(error, SendError::State(SliceError::GoneKey))
+                && self.retry.unrecoverable(CardRefusal::GoneKey)
+            {
+                tracing::warn!(%error, "share mesh key is gone: the card is not published");
             }
         } else {
             self.retry.accepted();
