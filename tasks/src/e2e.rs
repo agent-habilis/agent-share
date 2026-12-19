@@ -1703,7 +1703,7 @@ fn run_webmcp(body: &str) -> Res<()> {
               return {{}};
             }}
             const raw = await document.modelContext.executeTool(
-              tools[name], JSON.stringify(args ?? {{}}),
+              tools[name], args ?? {{}},
             );
             return typeof raw === 'string' ? JSON.parse(raw) : raw;
           }};
