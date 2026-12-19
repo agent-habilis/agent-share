@@ -186,8 +186,7 @@ async function receive(ticket, destination, password) {
 
   // Node has no page to navigate away from: an open data channel keeps the
   // event loop alive, so a receive that does not close would never return.
-  client.leave_mesh()
-  client.close_connection()
+  await client.close()
   await shutdownWebRtc()
 }
 

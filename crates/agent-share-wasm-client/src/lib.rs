@@ -1164,6 +1164,22 @@ impl ShareClient {
             .close(0u32.into(), b"dev: closed from the info pane");
     }
 
+    /// Close the client for good: leave the mesh, close the connection, then
+    /// close the endpoints that hold relay links.
+    ///
+    /// A page lets go of all of this by navigating away. A process has no
+    /// page: an endpoint that stays open keeps its relay connection and its
+    /// timers alive, so the Node CLI would finish the download and never
+    /// exit.
+    pub async fn close(&self) {
+        self.leave_mesh();
+        self.connection.close(0u32.into(), b"client closed");
+        self._endpoint.close().await;
+        if let Some(lane) = &self.mesh_lane {
+            lane.close().await;
+        }
+    }
+
     /// The whole tree, in one shot: `{ dirs: [...], files: [...] }`.
     ///
     /// One request by design — the protocol has no per-directory listing op,
