@@ -124,6 +124,9 @@ pub(crate) fn launch(folder: &str, url: &str) -> Res<(u32, String)> {
             // with multicast, which fails in an agent session. Two peer
             // connections in one tab then never connect.
             "--disable-features=WebRtcHideLocalIpsWithMdns",
+            // Chrome 159 hides `document.modelContext` (WebMCP) behind this
+            // feature; the `webmcp-*` rows read it.
+            "--enable-features=WebMCP",
         ])
         .arg(&marker)
         .arg(url)
