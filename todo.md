@@ -42,7 +42,7 @@ the honest bound: browser identities are per-page-load, so this only bites
 when the recorded seeders did not themselves reload (the live-tab revival
 case); an everyone-reloaded mesh still rides the card path.
 
-Found by driving the full scenario in Chrome via agent-browse: seed two tabs,
+Found by driving the full scenario in Chrome: seed two tabs,
 kill the producer, reconnect + newcomer. `AGENT_SHARE_DISCOVERY_DEADLINE_SECS`
 and the web's `origin_cap_ms` connect param exist for exactly this loop.
 
@@ -99,7 +99,7 @@ extracted to `reoffer_due`, still at wait/2), race deadline 60 → 35 s, web
 backoff ceilings 30 → 10 s.
 
 Re-measured in the 2026-08-07 drill (two seeded tabs + newcomer, producer
-SIGKILLed, real Chrome via agent-browse): a live tab whose connection was
+SIGKILLed, real Chrome): a live tab whose connection was
 killed was **re-ready in 5 s** (noticed in ≤1 s, known-seeder redial won);
 a reloaded tab whose peers stayed alive reconnected in **2–9 s**; a fresh
 newcomer rendered and was ready in **38 s** (was ~80 s); and both-tabs
