@@ -362,11 +362,29 @@ fn http_get(port: u16, path: &str) -> Option<String> {
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).ok()?;
-    reply
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_owned())
+    // Chrome keeps the socket open after the body: read to `Content-Length`,
+    // not to the end of the stream.
+    let mut reply = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let (head_end, length) = loop {
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        reply.extend_from_slice(&chunk[..read]);
+        if let Some(position) = reply.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&reply[..position]).to_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))?
+                .trim()
+                .parse::<usize>()
+                .ok()?;
+            break (position + 4, length);
+        }
+    };
+    while reply.len() < head_end + length {
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        reply.extend_from_slice(&chunk[..read]);
+    }
+    String::from_utf8(reply[head_end..head_end + length].to_vec()).ok()
 }
 
 #[cfg(test)]
@@ -374,7 +392,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::{Socket, Window, call, evaluate, quit, wait_for, windows};
+    use super::{Socket, Window, call, evaluate, http_get, quit, wait_for, windows};
     use std::time::Duration;
 
     /// A window over a socket that a thread serves: for each request it sends
@@ -495,6 +513,26 @@ mod tests {
         let error = wait_for("never", "#gone", Duration::from_millis(300)).expect_err("a timeout");
         assert!(error.to_string().contains("#gone"), "{error}");
         quit("never");
+    }
+
+    /// Chrome ignores `Connection: close` and keeps the socket open after it
+    /// has sent the body.
+    #[test]
+    fn http_get_returns_the_body_of_a_server_that_keeps_the_socket_open() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a client");
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length:7\r\n\r\n[\"ok\"]\n")
+                .expect("the reply");
+            thread::sleep(Duration::from_secs(10));
+        });
+        let body = http_get(port, "/json/list").expect("a body");
+        assert_eq!(body, "[\"ok\"]\n");
     }
 
     #[test]
