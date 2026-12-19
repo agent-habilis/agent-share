@@ -458,7 +458,7 @@ pub(crate) fn clear_cache(folder: &str) {
 /// one run down with it, all with the identical error. Waiting first costs a
 /// few milliseconds when the window is already up, which is the normal case.
 pub(crate) fn await_window(folder: &str) -> Res<()> {
-    cdp::wait_for(folder, "body", Duration::from_mins(1))
+    cdp::wait_loaded(folder, Duration::from_mins(1))
         .map_err(|error| format!("the browser window never became drivable: {error}"))?;
     Ok(())
 }

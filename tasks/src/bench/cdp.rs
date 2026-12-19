@@ -189,17 +189,32 @@ pub(crate) fn evaluate(folder: &str, expression: &str) -> Res<String> {
 
 /// Wait until `selector` matches in the window `folder` names.
 pub(crate) fn wait_for(folder: &str, selector: &str, timeout: Duration) -> Res<()> {
-    let expression = format!(
-        "String(!!document.querySelector({}))",
-        serde_json::Value::from(selector)
-    );
+    let condition = format!("!!document.querySelector({})", serde_json::Value::from(selector));
+    wait_until(folder, &condition, selector, timeout)
+}
+
+/// Wait until the page has left `about:blank` and finished loading. Chrome
+/// opens the window on `about:blank` and navigates a moment later, and an
+/// `about:blank` page already has a `body`: a cell that ran then would find no
+/// element, no storage and no `modelContext`.
+pub(crate) fn wait_loaded(folder: &str, timeout: Duration) -> Res<()> {
+    wait_until(
+        folder,
+        "document.readyState === 'complete' && location.href !== 'about:blank'",
+        "a loaded page",
+        timeout,
+    )
+}
+
+fn wait_until(folder: &str, condition: &str, what: &str, timeout: Duration) -> Res<()> {
+    let expression = format!("String({condition})");
     let deadline = Instant::now() + timeout;
     loop {
         if evaluate(folder, &expression)? == "true" {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(format!("no {selector} after {} s", timeout.as_secs()).into());
+            return Err(format!("no {what} after {} s", timeout.as_secs()).into());
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -399,7 +414,9 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::{Socket, Window, call, evaluate, http_get, open_socket, quit, wait_for, windows};
+    use super::{
+        Socket, Window, call, evaluate, http_get, open_socket, quit, wait_for, wait_loaded, windows,
+    };
     use std::time::Duration;
 
     /// A window over a socket that a thread serves: for each request it sends
@@ -556,6 +573,21 @@ mod tests {
             thread::sleep(Duration::from_secs(2));
         });
         open_socket(&format!("ws://localhost:{port}/devtools/page/x")).expect("a socket");
+    }
+
+    #[test]
+    fn wait_loaded_asks_for_a_page_that_left_about_blank() {
+        register(
+            "blank",
+            served(vec![], |request| {
+                let expression = request["params"]["expression"].as_str().unwrap_or_default();
+                let loaded = expression.contains("location.href !== 'about:blank'")
+                    && expression.contains("readyState === 'complete'");
+                serde_json::json!({ "result": { "result": { "value": loaded.to_string() } } })
+            }),
+        );
+        wait_loaded("blank", Duration::from_secs(2)).expect("a loaded page");
+        quit("blank");
     }
 
     #[test]
