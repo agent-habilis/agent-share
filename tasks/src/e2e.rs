@@ -11,7 +11,7 @@
 //! something that broke, or guards an invariant whose violation would be
 //! silent. `docs/testing.md` says which lane covers what, and why.
 //!
-//! Not part of `cargo task ci`: it needs `agent-browse`, a built wasm, and the
+//! Not part of `cargo task ci`: it needs Chrome for Testing, a built wasm, and the
 //! network — a browser reaches a native producer by brokering JSEP over the
 //! iroh relay before any direct path exists. A missing prerequisite yields a
 //! **skipped cell naming the reason**, never a quiet pass, which is the rule
@@ -26,8 +26,7 @@ use xshell::Shell;
 
 use crate::TaskOutcome;
 use crate::bench::browser::{
-    Browser, await_window, clear_cache, evaluate, evaluate_in, js_string, run_browse,
-    start_dev_server,
+    Browser, await_window, clear_cache, evaluate, evaluate_in, js_string, reload, start_dev_server,
 };
 use crate::bench::proc::{Proc, Res, TempDir, run_capture, spawn_piped};
 use crate::bench::reap;
@@ -496,12 +495,8 @@ fn select(cells: &str) -> Res<Vec<&'static Cell>> {
 
 /// The first prerequisite that is not met, if any.
 fn missing_prerequisite(root: &Path) -> Option<String> {
-    if Command::new("agent-browse")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return Some("agent-browse is not installed".to_owned());
+    if let Err(reason) = crate::bench::cdp::chrome_binary() {
+        return Some(reason);
     }
     if !root.join(crate::bench::WASM_ARTIFACT).exists() {
         return Some("the wasm client is missing — run `cargo task web-wasm`".to_owned());
@@ -718,35 +713,13 @@ impl Page {
         let (producer, ticket) = serve(ctx.binary, dir.path(), password)?;
 
         let target = format!("{}app/files/{ticket}{query}", ctx.url);
-        run_browse(&["launch", "--headless", ctx.folder, &target])?;
-        reap::track_browser(ctx.folder);
-        let browser = Browser::new(ctx.folder.to_owned());
-
-        // Before any CDP: an unready window answers neither, and the two calls
-        // below used to be the first thing aimed at it. See `await_window`.
-        await_window(ctx.folder)?;
+        // `launch` waits until the window answers, before any CDP call.
+        let browser = Browser::launch(ctx.folder, &target)?;
 
         clear_cache(ctx.folder);
-        run_browse(&[
-            "cdp",
-            "Page.reload",
-            "{\"ignoreCache\":true}",
-            "--folder",
-            ctx.folder,
-        ])?;
-        // Readiness, not optimism. `launch` returning does not mean the window
-        // is drivable, and without this the first evaluate sometimes came back
-        // `no window for this folder` — which reads as a browser that was never
-        // started rather than one that was not ready yet.
-        run_browse(&[
-            "wait",
-            "--selector",
-            "body",
-            "--timeout",
-            "60000",
-            "--folder",
-            ctx.folder,
-        ])?;
+        reload(ctx.folder, true)?;
+        // Readiness, not optimism: the reload starts a new document.
+        await_window(ctx.folder)?;
 
         let page = Self {
             _browser: browser,
@@ -777,7 +750,7 @@ impl Page {
 /// Install the in-page instrumentation, before anything can go wrong.
 ///
 /// A free function rather than a method on [`Page`]: `evaluate` addresses
-/// whichever window `agent-browse` finds for the folder, so nothing here is
+/// whichever window the folder key names, so nothing here is
 /// scoped to a particular `Page` value and pretending otherwise would be a
 /// small lie about what is being driven.
 ///
@@ -1284,7 +1257,7 @@ fn cell_password_web_persist(ctx: &Ctx<'_>) -> Res<()> {
     click("Open share")?;
     wait_for_listing()?;
 
-    run_browse(&["cdp", "Page.reload", "{}", "--folder", ctx.folder])?;
+    reload(ctx.folder, false)?;
     await_window(ctx.folder)?;
     // Straight back to the listing. If the gate returns, the tab forgot.
     wait_for_listing()?;
@@ -1509,15 +1482,15 @@ fn web_producer_over(
 
 /// A second window's folder key.
 ///
-/// `agent-browse` gives one window per folder and keys its profile by that
-/// path, so a second peer needs a second real directory — and the separate
-/// profile is the point, not a side effect: one shared `IndexedDB` would let
+/// A window is keyed by a folder string and gets its own Chrome profile, so a
+/// second peer needs a second key — and the separate profile is the point, not
+/// a side effect: one shared `IndexedDB` would let
 /// the "fresh" consumer serve itself from its own chunk store and pass a
 /// propagation test while proving nothing.
 ///
-/// `target/` rather than a source directory, because the bare `evaluate` drives
-/// whatever window matches the *current* directory: pick somewhere a person
-/// might plausibly run `cargo task e2e` from and the two windows trade places.
+/// `target/` rather than the repo root, because the bare `evaluate` drives the
+/// window keyed to the repo root: use the same key and the two windows trade
+/// places.
 fn second_folder() -> String {
     util::repo_root().join("target").display().to_string()
 }
@@ -1566,11 +1539,7 @@ fn wait_for_true_at(
 
 /// [`open_window`], against an explicit folder, for a cell that runs two peers.
 fn open_window_in(folder: &str, target: &str) -> Res<Browser> {
-    run_browse(&["launch", "--headless", folder, target])?;
-    reap::track_browser(folder);
-    let browser = Browser::new(folder.to_owned());
-    await_window(folder)?;
-    Ok(browser)
+    Browser::launch(folder, target)
 }
 
 /// Launch a headless window on `target` and wait for it to be drivable.
@@ -1766,21 +1735,19 @@ fn run_webmcp(body: &str) -> Res<()> {
 /// found. Reported as a skip only where the version alone already settles it.
 fn webmcp_unavailable() -> Option<String> {
     let Some(reported) = crate::bench::chrome_version() else {
-        return Some("agent-browse reports no Chrome version".to_owned());
+        return Some("no Chrome version: Chrome for Testing is not available".to_owned());
     };
     let major = reported
         .split('.')
         .next()
         .and_then(|major| major.parse::<u32>().ok());
     let Some(major) = major else {
-        return Some(format!(
-            "agent-browse reports an unreadable Chrome version: {reported}"
-        ));
+        return Some(format!("an unreadable Chrome version: {reported}"));
     };
     if major < WEBMCP_MIN_CHROME {
         return Some(format!(
             "Chrome {major} has no WebMCP — {WEBMCP_MIN_CHROME}+ is needed \
-             (agent-browse chrome install --execute)"
+             (set CHROME_FOR_TESTING to a newer Chrome for Testing)"
         ));
     }
     None
@@ -2253,10 +2220,7 @@ fn cell_password_no_producer(ctx: &Ctx<'_>) -> Res<()> {
     producer.interrupt();
 
     let target = format!("{}app/files/{ticket}", ctx.url);
-    run_browse(&["launch", "--headless", ctx.folder, &target])?;
-    reap::track_browser(ctx.folder);
-    let _browser = Browser::new(ctx.folder.to_owned());
-    await_window(ctx.folder)?;
+    let _browser = Browser::launch(ctx.folder, &target)?;
 
     wait_for_true(
         "/Password required/.test(document.body.innerText)",

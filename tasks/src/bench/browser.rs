@@ -18,6 +18,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::cdp;
 use super::proc::{POLL, Proc, Res, spawn_piped_with_stderr};
 use super::row::{BenchReport, Cpu, Row};
 use super::{CellResult, Options, WASM_ARTIFACT};
@@ -41,25 +42,35 @@ const MESH: &str = "none (bench does not join a share mesh)";
 #[derive(Debug)]
 pub(crate) struct Browser {
     folder: String,
+    pid: u32,
 }
 
 impl Browser {
-    /// Take ownership of an already-launched window, so it is quit on drop.
+    /// Launch a headless Chrome on `url`, keyed by `folder`, and wait until it
+    /// answers.
     ///
-    /// Separate from launching on purpose: `e2e` launches one window per cell
-    /// at its own URL, and the guard is what makes a failed cell tear its
-    /// window down rather than leave it for the next one to inherit.
-    pub(crate) fn new(folder: String) -> Self {
-        Self { folder }
+    /// A guard on purpose: `e2e` launches one window per cell at its own URL,
+    /// and the guard is what makes a failed cell tear its window down rather
+    /// than leave it for the next one to inherit.
+    pub(crate) fn launch(folder: &str, url: &str) -> Res<Self> {
+        let (pid, marker) = cdp::launch(folder, url)?;
+        // Recorded by pid and profile, so a hard kill of the runner still
+        // gets this window reaped by the next run.
+        super::reap::track_pid(pid, &marker);
+        let browser = Self {
+            folder: folder.to_owned(),
+            pid,
+        };
+        // `launch` returning does not mean the page is drivable.
+        await_window(folder)?;
+        Ok(browser)
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = Command::new("agent-browse")
-            .args(["quit", &self.folder])
-            .output();
-        super::reap::untrack_browser(&self.folder);
+        cdp::quit(&self.folder);
+        super::reap::untrack_pid(self.pid);
     }
 }
 
@@ -126,13 +137,7 @@ pub(crate) fn cells(
 /// either way — only the JS glue's bundling differs, which matters for finding
 /// #4's load time but not for throughput.
 fn prepare() -> Result<(Proc, Browser), String> {
-    if Command::new("agent-browse")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return Err("agent-browse is not installed — the browser cells need it".to_owned());
-    }
+    cdp::chrome_binary()?;
     let root = util::repo_root();
     if !root.join(WASM_ARTIFACT).exists() {
         return Err("the wasm client is missing — run `cargo task web-wasm`".to_owned());
@@ -143,15 +148,8 @@ fn prepare() -> Result<(Proc, Browser), String> {
     let lab = format!("{url}app/lab");
     output::status("Launching", &format!("headless chrome on {lab}"));
 
-    run_browse(&["launch", "--headless", &folder, &lab])
+    let browser = Browser::launch(&folder, &lab)
         .map_err(|error| format!("launching headless chrome failed: {error}"))?;
-    super::reap::track_browser(&folder);
-    let browser = Browser {
-        folder: folder.clone(),
-    };
-
-    // Before any CDP, for the reason `await_window` gives.
-    await_window(&folder).map_err(|error| error.to_string())?;
 
     // Drop Chrome's HTTP cache, then reload with `ignoreCache`. A binary Chrome
     // already fetched could otherwise come back from cache while Bun re-bundles
@@ -159,25 +157,10 @@ fn prepare() -> Result<(Proc, Browser), String> {
     // mismatched `__wbindgen_cast_*` import — how the opt-level canary caught
     // it. See `clear_cache` for why losing that clear is survivable.
     clear_cache(&folder);
-    run_browse(&[
-        "cdp",
-        "Page.reload",
-        "{\"ignoreCache\":true}",
-        "--folder",
-        &folder,
-    ])
-    .map_err(|error| format!("reloading /lab failed: {error}"))?;
+    reload(&folder, true).map_err(|error| format!("reloading /lab failed: {error}"))?;
 
-    run_browse(&[
-        "wait",
-        "--selector",
-        "#rx-run",
-        "--timeout",
-        "60000",
-        "--folder",
-        &folder,
-    ])
-    .map_err(|error| format!("/lab never became interactive: {error}"))?;
+    cdp::wait_for(&folder, "#rx-run", Duration::from_mins(1))
+        .map_err(|error| format!("/lab never became interactive: {error}"))?;
     Ok((server, browser))
 }
 
@@ -418,40 +401,26 @@ fn parse_report(log: &str) -> Option<Res<BenchReport>> {
 
 /// Evaluate an expression in the page and return its string result.
 ///
-/// Drives whichever window `agent-browse` finds for the *current directory*,
-/// which is the repo root and so the one window a single-peer cell opened. A
-/// cell that opens two must say which one it means — see [`evaluate_in`].
+/// Drives the window keyed to the repo root, which is the one window a
+/// single-peer cell opened. A cell that opens two must say which one it means —
+/// see [`evaluate_in`].
 pub(crate) fn evaluate(expression: &str) -> Res<String> {
-    evaluate_at(expression, None)
+    evaluate_in(&util::repo_root().display().to_string(), expression)
 }
 
 /// [`evaluate`], against the window keyed to `folder`.
 pub(crate) fn evaluate_in(folder: &str, expression: &str) -> Res<String> {
-    evaluate_at(expression, Some(folder))
+    cdp::evaluate(folder, expression)
 }
 
-fn evaluate_at(expression: &str, folder: Option<&str>) -> Res<String> {
-    let params = serde_json::json!({
-        "expression": expression,
-        "returnByValue": true,
-        "awaitPromise": true,
-    })
-    .to_string();
-    let mut args = vec!["cdp", "Runtime.evaluate", &params];
-    if let Some(folder) = folder {
-        args.extend_from_slice(&["--folder", folder]);
-    }
-    let raw = run_browse(&args)?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("agent-browse returned non-JSON ({error}): {raw}"))?;
-    if let Some(details) = parsed.get("exceptionDetails") {
-        return Err(format!("the page threw while evaluating: {details}").into());
-    }
-    Ok(parsed
-        .pointer("/result/value")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_owned())
+/// Reload the page of the window keyed to `folder`.
+pub(crate) fn reload(folder: &str, ignore_cache: bool) -> Res<()> {
+    cdp::call(
+        folder,
+        "Page.reload",
+        &serde_json::json!({ "ignoreCache": ignore_cache }),
+    )?;
+    Ok(())
 }
 
 /// Drop Chrome's HTTP cache for `folder`'s window. Best-effort, on purpose.
@@ -469,7 +438,7 @@ fn evaluate_at(expression: &str, folder: Option<&str>) -> Res<String> {
 /// next call says so against a step whose failure means something.
 pub(crate) fn clear_cache(folder: &str) {
     for attempt in 0..2 {
-        if run_browse(&["cdp", "Network.clearBrowserCache", "{}", "--folder", folder]).is_ok() {
+        if cdp::call(folder, "Network.clearBrowserCache", &serde_json::json!({})).is_ok() {
             return;
         }
         if attempt == 0 {
@@ -484,42 +453,14 @@ pub(crate) fn clear_cache(folder: &str) {
 
 /// Block until the window for `folder` will answer, before anything drives it.
 ///
-/// `launch` returning does not mean the window is drivable. That was already
-/// known for `evaluate` — an unready window answers "no window for this folder"
-/// — but the CDP calls that clear the cache and reload were being issued
-/// *before* the first readiness wait, against the same not-yet-ready window.
-/// Measured: `Network.clearBrowserCache` timed out and took 15 browser cells of
+/// `launch` returning does not mean the window is drivable. Measured: a CDP
+/// call aimed at a not-yet-ready window timed out and took 15 browser cells of
 /// one run down with it, all with the identical error. Waiting first costs a
 /// few milliseconds when the window is already up, which is the normal case.
 pub(crate) fn await_window(folder: &str) -> Res<()> {
-    run_browse(&[
-        "wait",
-        "--selector",
-        "body",
-        "--timeout",
-        "60000",
-        "--folder",
-        folder,
-    ])
-    .map_err(|error| format!("the browser window never became drivable: {error}"))?;
+    cdp::wait_for(folder, "body", Duration::from_mins(1))
+        .map_err(|error| format!("the browser window never became drivable: {error}"))?;
     Ok(())
-}
-
-pub(crate) fn run_browse(args: &[&str]) -> Res<String> {
-    let output = Command::new("agent-browse")
-        .args(args)
-        .output()
-        .map_err(|error| format!("running agent-browse {}: {error}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "agent-browse {} exited {}: {}",
-            args.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// A JSON string literal — safe to paste into an injected expression.

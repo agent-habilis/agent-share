@@ -26,6 +26,7 @@ use crate::TaskOutcome;
 use crate::util::{self, output};
 
 pub(crate) mod browser;
+pub(crate) mod cdp;
 pub(crate) mod mount;
 pub(crate) mod proc;
 pub(crate) mod reap;
@@ -370,23 +371,11 @@ fn os_version(sh: &Shell) -> String {
     format!("{name} {}", read(sh, "sw_vers -productVersion"))
 }
 
-/// `None` when `agent-browse` is not installed — the browser cells then record
-/// a reasoned skip rather than failing the run. Mirrors the optional-tool probe
-/// `ci::wasm_clang` already uses.
-///
-/// Not `xshell`'s `read()`: `agent-browse status` reports on **stderr** (it is
-/// a cargo-style status block, not a machine product), so reading stdout alone
-/// finds nothing and leaks the block into our own output.
+/// The version of the Chrome the browser cells drive, or `None` when there is
+/// no Chrome for Testing — the browser cells then record a reasoned skip
+/// rather than failing the run.
 pub(crate) fn chrome_version() -> Option<String> {
-    let output = Command::new("agent-browse").arg("status").output().ok()?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("Chrome version:"))
-        .map(|version| version.trim().to_owned())
+    cdp::chrome_version()
 }
 
 /// Read a command's trimmed stdout, or an empty string if it is unavailable —
