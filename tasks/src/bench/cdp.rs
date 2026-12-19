@@ -133,11 +133,7 @@ pub(crate) fn launch(folder: &str, url: &str) -> Res<(u32, String)> {
         .map_err(|error| format!("could not start {}: {error}", binary.display()))?;
     let pid = chrome.id();
     let connected = devtools_port(&profile, &mut chrome).and_then(|port| {
-        let (socket, _) = tungstenite::connect(page_socket_url(port)?)
-            .map_err(|error| format!("could not open the page's CDP socket: {error}"))?;
-        if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
-            let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
-        }
+        let socket = open_socket(&page_socket_url(port)?)?;
         Ok(socket)
     });
     let socket = match connected {
@@ -324,6 +320,17 @@ fn devtools_port(profile: &Path, chrome: &mut Child) -> Res<u16> {
     Err("Chrome never opened its debugging port".into())
 }
 
+/// The page's `WebSocket`, with a read timeout so a hung page cannot block
+/// the run.
+fn open_socket(url: &str) -> Res<Socket> {
+    let (socket, _) = tungstenite::connect(url)
+        .map_err(|error| format!("could not open the page's CDP socket: {error}"))?;
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
+    }
+    Ok(socket)
+}
+
 /// The page target's `WebSocket` URL. Chrome writes `DevToolsActivePort`
 /// before its page target exists, so the target list is read until a page
 /// shows.
@@ -359,7 +366,7 @@ fn http_get(port: u16, path: &str) -> Option<String> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
     .ok()?;
     // Chrome keeps the socket open after the body: read to `Content-Length`,
@@ -392,7 +399,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::{Socket, Window, call, evaluate, http_get, quit, wait_for, windows};
+    use super::{Socket, Window, call, evaluate, http_get, open_socket, quit, wait_for, windows};
     use std::time::Duration;
 
     /// A window over a socket that a thread serves: for each request it sends
@@ -525,7 +532,11 @@ mod tests {
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("a client");
             let mut request = [0_u8; 512];
-            let _ = stream.read(&mut request);
+            let read = stream.read(&mut request).expect("a request");
+            let request = String::from_utf8_lossy(&request[..read]);
+            // Chrome builds the page's socket URL from this header: without
+            // the port the URL has none.
+            assert!(request.contains(&format!("Host: 127.0.0.1:{port}\r\n")), "{request}");
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length:7\r\n\r\n[\"ok\"]\n")
                 .expect("the reply");
@@ -533,6 +544,18 @@ mod tests {
         });
         let body = http_get(port, "/json/list").expect("a body");
         assert_eq!(body, "[\"ok\"]\n");
+    }
+
+    #[test]
+    fn open_socket_connects_to_a_plain_ws_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("a client");
+            let _socket = tungstenite::accept(stream).expect("a handshake");
+            thread::sleep(Duration::from_secs(2));
+        });
+        open_socket(&format!("ws://localhost:{port}/devtools/page/x")).expect("a socket");
     }
 
     #[test]
