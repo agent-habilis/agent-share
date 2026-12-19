@@ -40,11 +40,14 @@ clap_mangen = "0.2"
 anstyle = "1"
 anstream = "0.6"
 # `bench` parses `agent-share bench --output json` and writes `docs/perf/`.
-# Both versions mirror the root workspace's, so nothing new enters Cargo.lock.
+# Both versions mirror the root workspace's, so these two add nothing to
+# Cargo.lock.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The plain CDP client of the browser cells (`src/bench/cdp.rs`): one
 # `WebSocket` to the page, over `ws://` to 127.0.0.1 only, so no TLS stack.
+# It adds one crate to Cargo.lock (`tungstenite`); its dependencies are already
+# locked.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [lints]
