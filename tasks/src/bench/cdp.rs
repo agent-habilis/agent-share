@@ -192,7 +192,10 @@ pub(crate) fn evaluate(folder: &str, expression: &str) -> Res<String> {
 
 /// Wait until `selector` matches in the window `folder` names.
 pub(crate) fn wait_for(folder: &str, selector: &str, timeout: Duration) -> Res<()> {
-    let condition = format!("!!document.querySelector({})", serde_json::Value::from(selector));
+    let condition = format!(
+        "!!document.querySelector({})",
+        serde_json::Value::from(selector)
+    );
     wait_until(folder, &condition, selector, timeout)
 }
 
@@ -416,11 +419,11 @@ fn http_get(port: u16, path: &str) -> Option<String> {
 mod tests {
     use std::net::TcpListener;
     use std::thread;
+    use std::time::Duration;
 
     use super::{
         Socket, Window, call, evaluate, http_get, open_socket, quit, wait_for, wait_loaded, windows,
     };
-    use std::time::Duration;
 
     /// A window over a socket that a thread serves: for each request it sends
     /// the events in `events` first, then the reply `answer` builds.
@@ -556,7 +559,10 @@ mod tests {
             let request = String::from_utf8_lossy(&request[..read]);
             // Chrome builds the page's socket URL from this header: without
             // the port the URL has none.
-            assert!(request.contains(&format!("Host: 127.0.0.1:{port}\r\n")), "{request}");
+            assert!(
+                request.contains(&format!("Host: 127.0.0.1:{port}\r\n")),
+                "{request}"
+            );
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length:7\r\n\r\n[\"ok\"]\n")
                 .expect("the reply");
