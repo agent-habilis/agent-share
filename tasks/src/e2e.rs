@@ -19,7 +19,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use xshell::Shell;
@@ -1274,6 +1274,11 @@ fn cell_password_web_persist(ctx: &Ctx<'_>) -> Res<()> {
     page.finish()
 }
 
+/// How long the node CLI has to exit on its own. A download takes about 4 s;
+/// a CLI that leaves a link or a timer open stays up for 30 s or more, so a
+/// bound of 20 s tells the two apart.
+const NODE_EXIT_BOUND: Duration = Duration::from_secs(20);
+
 /// `npx agent-share <ticket> --password` — the third client.
 ///
 /// The node CLI links the same wasm as the browser but drives it from a
@@ -1290,8 +1295,11 @@ fn cell_password_node_cli(ctx: &Ctx<'_>) -> Res<()> {
     cmd.arg(&cli)
         .arg(&ticket)
         .arg(dest.path())
-        .args(["--password", PASSWORD]);
-    let ok = run_capture(cmd, "e2e node consumer", NATIVE_TIMEOUT)?;
+        .args(["--password", PASSWORD])
+        // An inherited stdin changes whether the CLI exits: from a closed pipe
+        // it did, from /dev/null it did not. Fix it so the row means one thing.
+        .stdin(Stdio::null());
+    let ok = run_capture(cmd, "e2e node consumer", NODE_EXIT_BOUND)?;
 
     let wrong_dest = TempDir::new("e2e-node-wrong")?;
     let mut wrong_cmd = Command::new("node");
@@ -1299,7 +1307,8 @@ fn cell_password_node_cli(ctx: &Ctx<'_>) -> Res<()> {
         .arg(&cli)
         .arg(&ticket)
         .arg(wrong_dest.path())
-        .args(["--password", "not-the-password"]);
+        .args(["--password", "not-the-password"])
+        .stdin(Stdio::null());
     let wrong = run_capture(wrong_cmd, "e2e node consumer (wrong)", NATIVE_TIMEOUT)?;
     producer.interrupt();
 
