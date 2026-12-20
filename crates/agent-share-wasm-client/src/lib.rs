@@ -10,7 +10,7 @@
 //! Omit it for the default, `dynamic`, which races the origin's data channel
 //! against a seeder in the share's mesh. `webrtc` pins the origin lane, for
 //! tests. **Neither carries mount bytes over the iroh relay**: the relay
-//! (ticket ladder, often `relay.agent-habilis.com`) brokers signalling and
+//! (a rung of the habilis-network ladder) brokers signalling and
 //! gossip, and a mount that settles anywhere but the data channel fails.
 //!
 //! # The two-connection dance
