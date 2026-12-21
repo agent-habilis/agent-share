@@ -23,7 +23,7 @@ exclude = ["crates/agent-share-wasm-client"]
 # on toolchain expectations.
 [workspace.package]
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 
 # Shared by the crates here, pinned once so versions stay in lockstep. This
 # block was originally sized for the vendored mesh, which took most of its
@@ -40,15 +40,15 @@ rust-version = "1.93"
 # a path dep to a sibling checkout needed no round trip. habilis-network cuts tags
 # (vX.Y.Z); name the tag, never a raw rev, and keep it in step with
 # agent-gossip's.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "28d928af279433325711335cd2a47bc5ecc4604d" }
-habilis-network-protocol = { git = "https://github.com/agent-habilis/habilis-network", rev = "28d928af279433325711335cd2a47bc5ecc4604d", default-features = false }
-habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "28d928af279433325711335cd2a47bc5ecc4604d" }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
+habilis-network-protocol = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451", default-features = false }
+habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
 # For `ProtocolSet`, the type `SetupParams::with_protocols` takes; neither
 # `runtime` nor `net` re-exports it.
-habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "28d928af279433325711335cd2a47bc5ecc4604d" }
+habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
 # The content-addressed chunk store, a member of the same monorepo since
 # v0.6.0 (it grew up in this repo under crates/habilis-network-chunks and moved).
-habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "28d928af279433325711335cd2a47bc5ecc4604d" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal", "net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
