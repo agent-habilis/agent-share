@@ -554,9 +554,16 @@ mod tests {
         let port = listener.local_addr().expect("its address").port();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("a client");
-            let mut request = [0_u8; 512];
-            let read = stream.read(&mut request).expect("a request");
-            let request = String::from_utf8_lossy(&request[..read]);
+            // The client can send the request in more than one segment, so
+            // read to the blank line, not once.
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 512];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("a request");
+                assert!(read > 0, "the client closed before the blank line");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let request = String::from_utf8_lossy(&request);
             // Chrome builds the page's socket URL from this header: without
             // the port the URL has none.
             assert!(
