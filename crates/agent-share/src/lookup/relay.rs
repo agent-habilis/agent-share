@@ -90,6 +90,6 @@ mod tests {
         let offered = relay_mode(&RelayChoice::Disabled)
             .relay_map()
             .urls::<Vec<habilis_network::iroh::RelayUrl>>();
-        assert!(offered.is_empty());
+        assert!(offered.is_empty(), "{offered:?}");
     }
 }

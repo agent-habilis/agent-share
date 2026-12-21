@@ -917,7 +917,7 @@ mod chunk_tests {
         let (root, size, decoded) = decode_chunk_map(&body).expect("decode");
         assert_eq!(root, address(4));
         assert_eq!(size, 0);
-        assert!(decoded.is_empty());
+        assert!(decoded.is_empty(), "{decoded:?}");
     }
 
     /// A count larger than the body is a peer trying to make us allocate for
@@ -986,6 +986,6 @@ mod chunk_tests {
         let body = encode_have(0, &[]);
         let (chunks, bitmap) = decode_have(&body).expect("decode");
         assert_eq!(chunks, 0);
-        assert!(bitmap.is_empty());
+        assert!(bitmap.is_empty(), "{bitmap:?}");
     }
 }

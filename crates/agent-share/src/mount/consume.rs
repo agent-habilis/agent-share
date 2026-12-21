@@ -647,21 +647,17 @@ async fn bootstrap_from_seeders(
 
     let deadline = Instant::now() + SEEDER_CARDS_DEADLINE;
     let vouching: Vec<PeerCard> = loop {
-        let vouching: Vec<PeerCard> = book
-            .lock()
-            .ok()
-            .map(|cards| {
-                // Present peers only: a card left behind by a peer that has
-                // gone costs a dial that cannot be answered, and this loop is
-                // choosing who to reach rather than reading from anyone.
-                cards
-                    .present()
-                    .into_iter()
-                    .filter(|card| card.endpoint != local)
-                    .filter(|card| card.tree.is_some() && card.holds_something())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let vouching: Vec<PeerCard> = book.lock().ok().map_or_default(|cards| {
+            // Present peers only: a card left behind by a peer that has
+            // gone costs a dial that cannot be answered, and this loop is
+            // choosing who to reach rather than reading from anyone.
+            cards
+                .present()
+                .into_iter()
+                .filter(|card| card.endpoint != local)
+                .filter(|card| card.tree.is_some() && card.holds_something())
+                .collect()
+        });
         if !vouching.is_empty() {
             break vouching;
         }

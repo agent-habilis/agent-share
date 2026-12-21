@@ -221,8 +221,10 @@ mod tests {
     /// An empty or shapeless document is an empty roster, not a panic.
     #[test]
     fn a_document_with_no_peers_yields_nothing() {
-        assert!(entries_from_meta(&serde_json::json!({})).is_empty());
-        assert!(entries_from_meta(&serde_json::json!(7)).is_empty());
+        let from_object = entries_from_meta(&serde_json::json!({}));
+        assert!(from_object.is_empty(), "{from_object:?}");
+        let from_number = entries_from_meta(&serde_json::json!(7));
+        assert!(from_number.is_empty(), "{from_number:?}");
     }
 
     /// The fix, stated directly: presence comes from the roster, so a card
@@ -240,7 +242,8 @@ mod tests {
     /// peer on the roster that has published nothing yet is not a row either.
     #[test]
     fn a_roster_name_with_no_card_yields_nothing() {
-        assert!(live_cards(&[], &live(&["alice"])).is_empty());
+        let found = live_cards(&[], &live(&["alice"]));
+        assert!(found.is_empty(), "{found:?}");
     }
 
     /// Two author keys, one machine. It is one peer, and both readings of the
@@ -261,7 +264,8 @@ mod tests {
     #[test]
     fn an_empty_roster_shows_nobody() {
         let entries = [entry("alice", "ep-a")];
-        assert!(live_cards(&entries, &BTreeSet::new()).is_empty());
+        let found = live_cards(&entries, &BTreeSet::new());
+        assert!(found.is_empty(), "{found:?}");
     }
 
     fn book() -> Roster {
@@ -290,7 +294,9 @@ mod tests {
     #[test]
     fn a_book_nobody_has_filled_in_is_empty() {
         let empty = Roster::default();
-        assert!(empty.present().is_empty());
-        assert!(empty.all().is_empty());
+        let present = empty.present();
+        assert!(present.is_empty(), "{present:?}");
+        let all = empty.all();
+        assert!(all.is_empty(), "{all:?}");
     }
 }

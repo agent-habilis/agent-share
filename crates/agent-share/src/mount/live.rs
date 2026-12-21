@@ -890,7 +890,7 @@ mod tests {
         // Already current: an empty chain, which is the common answer.
         let (version, _, chain) = tree.deltas_since(held.version).expect("current");
         assert_eq!(version, held.version);
-        assert!(chain.is_empty());
+        assert!(chain.is_empty(), "{chain:?}");
 
         rescan(&tree, &[("a", 4096)]);
         rescan(&tree, &[("a", 4096), ("b", 7)]);

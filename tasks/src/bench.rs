@@ -390,8 +390,7 @@ fn read(sh: &Shell, line: &str) -> String {
         .quiet()
         .ignore_status()
         .read()
-        .map(|text| text.trim().to_owned())
-        .unwrap_or_default()
+        .map_or_default(|text| text.trim().to_owned())
 }
 
 /// The RFC wants three runs "reproducible within noise"; say so out loud when

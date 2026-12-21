@@ -713,7 +713,7 @@ mod tests {
         assert!(tail_eof);
 
         let (past, past_eof) = fs.read(readme, 5, 1).await.expect("read past eof");
-        assert!(past.is_empty());
+        assert!(past.is_empty(), "{past:?}");
         assert!(past_eof);
     }
 

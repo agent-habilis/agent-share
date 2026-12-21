@@ -129,6 +129,5 @@ fn owns(pid: u32, marker: &str) -> bool {
 fn is_mounted(mountpoint: &str) -> bool {
     Command::new("mount")
         .output()
-        .ok()
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains(mountpoint))
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(mountpoint))
 }

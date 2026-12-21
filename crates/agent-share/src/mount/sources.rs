@@ -178,11 +178,7 @@ impl SourceSet {
             self.seeder.adopt(index, row);
             return;
         }
-        let rows = self
-            .rows
-            .lock()
-            .map(|rows| rows.clone())
-            .unwrap_or_default();
+        let rows = self.rows.lock().map_or_default(|rows| rows.clone());
         self.seeder.update(Arc::clone(&self.envelope), rows, store);
     }
 

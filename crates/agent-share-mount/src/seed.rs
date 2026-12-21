@@ -461,9 +461,13 @@ impl<S: ChunkSource + 'static> ServeSource for Seeder<S> {
         (ReadStatus::Ok, out)
     }
 
-    async fn answer_chunk_map(&self, index: u32) -> Option<ChunkMap> {
+    fn answer_chunk_map(&self, index: u32) -> impl Future<Output = Option<ChunkMap>> {
         let inner = self.0.read().expect("the seeder lock is poisoned");
-        inner.state.as_ref()?.rows.get(&index).cloned()
+        let rows = inner
+            .state
+            .as_ref()
+            .and_then(|state| state.rows.get(&index).cloned());
+        std::future::ready(rows)
     }
 
     async fn answer_chunk(&self, address: ChunkHash) -> Option<Vec<u8>> {
@@ -522,7 +526,7 @@ mod tests {
         futures::executor::block_on(async {
             let (status, bytes) = seeder.answer_read(0, 0, 1024).await;
             assert_eq!(status, agent_share_proto::manifest::ReadStatus::BadIndex);
-            assert!(bytes.is_empty());
+            assert!(bytes.is_empty(), "{bytes:?}");
             assert!(seeder.answer_chunk_map(0).await.is_none());
             assert!(seeder.answer_chunk(chunk_hash(b"anything")).await.is_none());
             assert!(

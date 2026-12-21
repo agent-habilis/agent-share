@@ -234,15 +234,12 @@ fn present_keys(state: &EventLoopState, own: &AuthorKey) -> BTreeSet<String> {
 
 /// Snapshot the present peers out of a shared book.
 fn cards_from_book(book: &CardBook) -> Vec<PeerCard> {
-    book.lock()
-        .ok()
-        .map(|book| book.present())
-        .unwrap_or_default()
+    book.lock().ok().map_or_default(|book| book.present())
 }
 
 /// Peers we hold a data channel with. A browser tab can hold two sessions.
 fn direct_peers(webrtc: &WebRtcHandle, book: &CardBook) -> usize {
-    let cards = book.lock().ok().map(|book| book.all()).unwrap_or_default();
+    let cards = book.lock().ok().map_or_default(|book| book.all());
     let transport = webrtc.transport();
     let sessions = transport.live_peer_ids().map(|id| id.to_string());
     distinct_peers(sessions, &cards).len()
@@ -604,8 +601,7 @@ impl ShareMesh {
                     let (present, held) = book
                         .lock()
                         .ok()
-                        .map(|book| (book.present().len(), book.all().len()))
-                        .unwrap_or_default();
+                        .map_or_default(|book| (book.present().len(), book.all().len()));
                     tracing::info!(
                         gossip = live.load(Ordering::Relaxed).saturating_sub(1),
                         direct = direct_peers(&webrtc, &book),
@@ -1025,12 +1021,10 @@ mod tests {
 
     #[test]
     fn an_empty_document_yields_an_empty_roster() {
-        assert!(
-            roster(&serde_json::json!({}), &["alice"])
-                .present()
-                .is_empty()
-        );
-        assert!(roster(&meta_with(&[]), &["alice"]).present().is_empty());
+        let from_json = roster(&serde_json::json!({}), &["alice"]).present();
+        assert!(from_json.is_empty(), "{from_json:?}");
+        let from_meta = roster(&meta_with(&[]), &["alice"]).present();
+        assert!(from_meta.is_empty(), "{from_meta:?}");
     }
 
     #[test]
