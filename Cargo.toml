@@ -49,15 +49,7 @@ habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/
 # The content-addressed chunk store, a member of the same monorepo since
 # v0.6.0 (it grew up in this repo under crates/habilis-network-chunks and moved).
 habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "signal", "net", "process"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
 anyhow = "1"
-anstyle = "1"
-anstream = "0.6"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
-async-trait = "0.1.89"
 # NOTE: no `iroh` entry, and no `[patch.crates-io]` anywhere in this repo. The
 # iroh family is reached through `habilis_network::iroh` / `habilis_network_protocol::iroh_base`,
 # and `habilis-network` owns which fork and revision that is. Declaring iroh here would
@@ -65,9 +57,6 @@ async-trait = "0.1.89"
 # in one graph, surfacing later as an E0308 on types that look identical. This
 # entry used to say 1.0.1 while every other manifest said 1.0.2; deleting the
 # declaration is the only fix for that class of drift that cannot regress.
-bs58 = "0.5"
-sha2 = "0.10"
-rand = "0.9"
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
