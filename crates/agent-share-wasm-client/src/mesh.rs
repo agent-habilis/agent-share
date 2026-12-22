@@ -40,7 +40,7 @@ use habilis_network::protocol::{
     Nickname, TransportPolicy, UnlockError,
 };
 use habilis_network::runtime::{
-    CreateParams, InjectedEndpoint, JoinParams, LiveCount, Node, Resolved, SendError, SetupError,
+    CreateParams, GoodbyeHandle, InjectedEndpoint, JoinParams, LiveCount, Node, Resolved, SendError, SetupError,
     SetupParams, SignalHandling, SliceError, derive_topic_mesh_with, setup_mesh,
 };
 use habilis_network_iroh_transport_util::ProtocolSet;
@@ -440,6 +440,9 @@ pub struct MeshPeer {
     /// note there on why a `self`-by-value method is a trap through
     /// wasm-bindgen.
     node: RefCell<Option<Node<ShareMeshDriver>>>,
+    /// Kept beside the node because `leave` takes the node out and then waits,
+    /// and a page that unloads in that wait must still say goodbye.
+    goodbye: GoodbyeHandle,
 }
 
 #[wasm_bindgen]
@@ -702,6 +705,19 @@ impl MeshPeer {
         }
         Ok(())
     }
+
+    /// Leave at once, in the stack of a `pagehide` handler. The loop signs a
+    /// new `Left`, sends it first and ends with no wait: a timer does not fire
+    /// after `pagehide`, so nothing here waits on one. A later `leave` or
+    /// `goodbye` finds no node and does nothing.
+    pub(crate) fn goodbye(&self) {
+        let _ = self.goodbye.now();
+        if let Some(node) = self.node.borrow_mut().take() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = node.leave().await;
+            });
+        }
+    }
 }
 
 /// Stand the node up from resolved params. Shared by create and join — the only
@@ -891,6 +907,7 @@ async fn spawn_peer_inner(
         clients,
         tree,
         serving,
+        goodbye: node.goodbye_handle(),
         node: RefCell::new(Some(node)),
     })
 }

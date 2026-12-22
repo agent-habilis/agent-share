@@ -1078,31 +1078,30 @@ impl ShareClient {
     /// can still be given up. The page-death path (`pagehide`) — nothing
     /// after this can reuse the membership, so nothing is kept.
     ///
-    /// Be careful what you expect of the async half. This file has measured
-    /// that spawned tasks do not run during page teardown, so the
-    /// `peer.leave()` broadcast and the endpoint closes below are best
-    /// effort that mostly does not happen: on a real tab close the browser
-    /// tears the process down first, and this membership's relay
-    /// registrations go on looking held until the far side times them out.
-    /// Removing the registry entry and detaching the hubs is the part that
-    /// is actually reliable, because both are synchronous, so both happen
-    /// here rather than inside the task. Nothing downstream may be sized
-    /// against a graceful departure that this path cannot promise — the
-    /// ghost roster is a fact of tab-closing until the engine grows a
-    /// synchronous departure signal.
+    /// The `Left` goes out through `MeshPeer::goodbye`, in the stack of the
+    /// handler: a spawned task does not run during page teardown. It is a
+    /// race against the end of the page, so a tab can still lose it; peers
+    /// then drop the key when its alive timeout ends. The endpoint closes in
+    /// the task below are best effort for the same reason. Removing the
+    /// registry entry and detaching the hubs is synchronous too.
     pub fn shutdown_mesh(&self) {
         close_mount_signal(&self.signal_endpoint);
         let waiting =
             WAITING_MESHES.with(|meshes| meshes.borrow_mut().remove(&share_mesh_key(&self.token)));
-        // Synchronous, so it survives a teardown that eats the task below.
-        if let Some(waiting) = waiting.as_ref() {
-            waiting.detach_hubs();
-        }
         let previous = std::mem::replace(&mut *self.mesh.borrow_mut(), MeshSlot::Left);
         let own = match previous {
             MeshSlot::Joined(peer) => Some(peer),
             MeshSlot::Pending | MeshSlot::Left => None,
         };
+        // Synchronous, so they survive a teardown that eats the task below.
+        // The `Left` goes first: it is the one frame that ends the presence
+        // of this tab on every roster.
+        for peer in own.iter().chain(waiting.as_ref().map(|shared| &shared.peer)) {
+            peer.goodbye();
+        }
+        if let Some(waiting) = waiting.as_ref() {
+            waiting.detach_hubs();
+        }
         wasm_bindgen_futures::spawn_local(async move {
             // One goodbye per membership: a dead-origin client's own
             // membership *is* the waiting one, and its retire below carries
