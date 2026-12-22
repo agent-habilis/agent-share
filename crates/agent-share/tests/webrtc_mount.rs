@@ -190,7 +190,7 @@ async fn endpoint_on_relay(
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut key_bytes);
     let key = SecretKey::from_bytes(&key_bytes);
     let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
-    let mut builder = Endpoint::builder(presets::Minimal)
+    let mut builder = habilis_network::endpoint_builder(presets::Minimal)
         .secret_key(key)
         .relay_mode(habilis_network::iroh::RelayMode::Custom(relay))
         // `run_relay_server` serves self-signed certs, so an endpoint that
@@ -302,7 +302,7 @@ async fn the_mount_selects_webrtc_over_a_warm_relay_path() {
     // it only speaks JSEP over the relay, and a transport can bind to one
     // endpoint. The session it negotiates is attached to the hub the *mount*
     // endpoint owns, which is all that matters.
-    let consumer = Endpoint::builder(presets::Minimal)
+    let consumer = habilis_network::endpoint_builder(presets::Minimal)
         .secret_key(consumer_key.clone())
         .relay_mode(habilis_network::iroh::RelayMode::Custom(relay_map.clone()))
         .ca_tls_config(habilis_network::iroh::tls::CaTlsConfig::insecure_skip_verify())

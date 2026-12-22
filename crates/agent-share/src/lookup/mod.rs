@@ -98,7 +98,8 @@ pub(crate) async fn build_endpoint_with_admission(
         // rustls crypto provider. The mDNS / DHT address-lookups are
         // wired **after** bind (below) — in iroh 1.0 they live in
         // companion crates and need the bound endpoint's id.
-        Endpoint::builder(presets::Minimal).relay_mode(relay::relay_mode(&lookups.relay))
+        habilis_network::endpoint_builder(presets::Minimal)
+            .relay_mode(relay::relay_mode(&lookups.relay))
     };
 
     if let Some(secret_key) = secret_key {
