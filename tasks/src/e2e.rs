@@ -26,9 +26,12 @@ use xshell::Shell;
 
 use crate::TaskOutcome;
 use crate::bench::browser::{
-    Browser, await_window, clear_cache, evaluate, evaluate_in, js_string, reload, start_dev_server,
+    Browser, await_window, clear_cache, close_page, evaluate, evaluate_in, js_string, reload,
+    start_dev_server,
 };
-use crate::bench::proc::{Proc, Res, TempDir, run_capture, spawn_piped};
+use crate::bench::proc::{
+    Lines, Proc, Res, TempDir, run_capture, spawn_piped, spawn_piped_with_stderr,
+};
 use crate::bench::reap;
 use crate::util::{self, output};
 
@@ -389,7 +392,30 @@ const CELLS: &[Cell] = &[
         transport: Transport::Dynamic,
         precheck: Some(webmcp_unavailable),
     },
+    Cell {
+        name: "goodbye-reload",
+        run: cell_goodbye_reload,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
+    Cell {
+        name: "goodbye-close",
+        run: cell_goodbye_close,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
 ];
+
+/// Rows that `all` leaves out. They run only when asked for by name.
+///
+/// A goodbye row repeats a browser round 15 times and counts how often the
+/// producer saw the tab leave in time, so it takes minutes and is a
+/// measurement before it is a gate.
+const OPT_IN_PREFIX: &str = "goodbye-";
 
 pub(crate) fn run(sh: &Shell, cells: &str) -> TaskOutcome {
     reap::reap_stale();
@@ -451,7 +477,10 @@ pub(crate) fn run(sh: &Shell, cells: &str) -> TaskOutcome {
 /// must never invent.
 fn select(cells: &str) -> Res<Vec<&'static Cell>> {
     if cells.trim() == "all" {
-        return Ok(CELLS.iter().collect());
+        return Ok(CELLS
+            .iter()
+            .filter(|cell| !cell.name.starts_with(OPT_IN_PREFIX))
+            .collect());
     }
     cells
         .split(',')
@@ -2431,4 +2460,161 @@ fn cell_webmcp_activity(ctx: &Ctx<'_>) -> Res<()> {
     )?;
 
     page.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Goodbye: a closed or reloaded tab must be seen leaving
+// ---------------------------------------------------------------------------
+
+/// Rounds per goodbye row. Every round must pass.
+const GOODBYE_ROUNDS: usize = 15;
+
+/// How long the producer has to show a tab gone after the tab says goodbye.
+///
+/// The producer prints its peer count once a second, so a delivered `Left`
+/// shows within 1 s plus the print. A tab that never delivered it is dropped on
+/// a timeout that is far longer than this.
+const GOODBYE_BOUND: Duration = Duration::from_secs(4);
+
+/// Serve a fixture and keep the producer's own output, which carries the peer
+/// counts. The JSON mode of [`serve`] is silent about them.
+fn serve_reporting(binary: &str, dir: &Path) -> Res<(Proc, Lines, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("serve").arg(dir);
+    let (producer, mut lines) = spawn_piped_with_stderr(cmd, "e2e goodbye producer")?;
+    let Some(line) = lines.wait_for("Mount", Duration::from_mins(1)) else {
+        return Err(format!(
+            "the producer never printed a mount line; output was:\n{}",
+            lines.transcript()
+        )
+        .into());
+    };
+    let ticket = line
+        .split_whitespace()
+        .skip_while(|word| *word != "agent-share")
+        .nth(1)
+        .ok_or_else(|| format!("no ticket in the producer's line: {line}"))?
+        .to_owned();
+    Ok((producer, lines, ticket))
+}
+
+/// The producer's last word on how many peers are on the mesh, from `lines`.
+fn mesh_counts(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .filter(|line| line.contains("Peers"))
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let at = words.iter().position(|word| *word == "Peers")?;
+            words.get(at + 1)?.parse().ok()
+        })
+        .collect()
+}
+
+/// Wait until the producer reports `want` peers, in a line after `mark`.
+fn wait_for_mesh_count(lines: &mut Lines, mark: usize, want: usize, timeout: Duration) -> Res<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if mesh_counts(&lines.since(mark)).contains(&want) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the producer never reported {want} peer(s); it said {:?}",
+                mesh_counts(&lines.since(mark))
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A reloaded tab says goodbye from `pagehide`: the producer must never count
+/// the old tab and the new one together.
+fn cell_goodbye_reload(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+    let _browser = Browser::launch(ctx.folder, &target)?;
+    wait_for_listing()?;
+    wait_for_mesh_count(&mut lines, 0, 1, CONNECT_TIMEOUT)?;
+
+    let mut missed = Vec::new();
+    for round in 1..=GOODBYE_ROUNDS {
+        let mark = lines.mark();
+        reload(ctx.folder, false)?;
+        await_window(ctx.folder)?;
+        wait_for_listing()?;
+        std::thread::sleep(GOODBYE_BOUND);
+        let counts = mesh_counts(&lines.since(mark));
+        if counts.iter().any(|count| *count > 1) {
+            missed.push(format!("round {round}: counts {counts:?}"));
+        }
+    }
+    producer.interrupt();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the old tab was still counted after a reload in {} of {GOODBYE_ROUNDS} rounds: {}",
+        missed.len(),
+        missed.join("; ")
+    )
+    .into())
+}
+
+/// A closed tab says goodbye from `pagehide`: the producer must show it gone
+/// within [`GOODBYE_BOUND`].
+fn cell_goodbye_close(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+
+    let mut missed = Vec::new();
+    for round in 1..=GOODBYE_ROUNDS {
+        let opened = lines.mark();
+        let browser = Browser::launch(ctx.folder, &target)?;
+        wait_for_listing()?;
+        wait_for_mesh_count(&mut lines, opened, 1, CONNECT_TIMEOUT)
+            .map_err(|error| format!("round {round}: {error}"))?;
+        let mark = lines.mark();
+        close_page(ctx.folder);
+        let gone = wait_for_mesh_count(&mut lines, mark, 0, GOODBYE_BOUND).is_ok();
+        if !gone {
+            missed.push(format!(
+                "round {round}: counts {:?}",
+                mesh_counts(&lines.since(mark))
+            ));
+        }
+        drop(browser);
+        // Let the producer settle on zero before the next tab arrives.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    producer.interrupt();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "a closed tab was still counted after {} s in {} of {GOODBYE_ROUNDS} rounds: {}",
+        GOODBYE_BOUND.as_secs(),
+        missed.len(),
+        missed.join("; ")
+    )
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mesh_counts;
+
+    #[test]
+    fn mesh_counts_reads_the_peer_lines_and_nothing_else() {
+        let lines = [
+            "     Serving /tmp/share".to_owned(),
+            "       Peers 1 on mesh (1 reading) · 0 direct".to_owned(),
+            "       Peers 0 on mesh · 0 direct".to_owned(),
+            "       Peers 2 on mesh (2 reading) · 1 direct".to_owned(),
+        ];
+        assert_eq!(mesh_counts(&lines), vec![1, 0, 2]);
+    }
 }

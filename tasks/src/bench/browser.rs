@@ -423,6 +423,14 @@ pub(crate) fn reload(folder: &str, ignore_cache: bool) -> Res<()> {
     Ok(())
 }
 
+/// Close the page of the window keyed to `folder`, the way a user closes a tab.
+///
+/// `pagehide` fires, which a kill of the browser process never does. Chrome may
+/// drop the socket before it answers, so a failed reply is not an error here.
+pub(crate) fn close_page(folder: &str) {
+    drop(cdp::call(folder, "Page.close", &serde_json::json!({})));
+}
+
 /// Drop Chrome's HTTP cache for `folder`'s window. Best-effort, on purpose.
 ///
 /// A timeout here must not fail a cell. Measured across three full suites, this
