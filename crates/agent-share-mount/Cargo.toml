@@ -52,4 +52,4 @@ futures = "0.3"
 # The tag must stay in step with the workspace root and with
 # `agent-share-wasm-client`, which restates it for the same reason. Three copies
 # is the cost of a dependency that means different things on two targets.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c", default-features = false }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "71818f4fa88ddb26b9bd1a10363f24a4fb79c892", default-features = false }
