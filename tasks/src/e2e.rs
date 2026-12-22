@@ -2614,6 +2614,7 @@ fn cell_goodbye_bfcache(ctx: &Ctx<'_>) -> Res<()> {
 
     let back = lines.mark();
     history_back(ctx.folder)?;
+    await_window(ctx.folder)?;
     std::thread::sleep(Duration::from_secs(2));
     let seen = evaluate_in(
         ctx.folder,
