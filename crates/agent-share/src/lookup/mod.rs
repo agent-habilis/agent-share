@@ -165,7 +165,15 @@ pub(crate) async fn build_endpoint_with_admission(
 
 #[cfg(test)]
 mod tests {
-    use super::{LookupOpts, build_endpoint};
+    use std::time::Duration;
+
+    use habilis_network::ClientIdentity;
+    use habilis_network::iroh::RelayUrl;
+    use habilis_network_iroh_webrtc_transport::test_override;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::{LookupOpts, RelayChoice, build_endpoint};
 
     // Binds the `Minimal`-based reachable branch (the default relay
     // ladder, no lookup wired) and the loopback all-off branch. mDNS
@@ -196,5 +204,77 @@ mod tests {
         .await
         .expect("endpoint with pinned relay ladder must bind");
         endpoint.close().await;
+    }
+
+    /// The `User-Agent` of the first request that a relay of ours gets from the
+    /// endpoint that `build_endpoint` makes.
+    ///
+    /// The relay is a bare socket on this machine: the request head is all the
+    /// test needs, so it answers nothing. The override makes the loopback relay
+    /// one of ours, as hn's own tests do.
+    async fn user_agent_of_the_first_relay_request() -> Option<String> {
+        let identity = ClientIdentity::new("agent-share", "9.9.9").expect("a valid identity");
+        let _set = test_override::set(Some(identity));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let url: RelayUrl = format!("http://{}/", listener.local_addr().expect("relay address"))
+            .parse()
+            .expect("the relay URL parses");
+        let lookups = LookupOpts {
+            mdns: false,
+            dht: false,
+            relay: RelayChoice::Custom(vec![url]),
+        };
+        let endpoint = build_endpoint(&lookups, None, None, Vec::new(), None, false)
+            .await
+            .expect("the endpoint binds");
+        // The relay probe (`GET /ping`) comes first and carries no identity;
+        // the request that opens the relay session is the `WebSocket` upgrade.
+        let upgrade = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept a dial");
+                let head = request_head(&mut stream).await;
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    return head;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        })
+        .await
+        .expect("the endpoint opens a relay session within 15 s");
+        endpoint.close().await;
+        upgrade.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("user-agent")
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    /// Read one request head, up to the blank line, from `stream`.
+    async fn request_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// An endpoint that reaches a relay of ours says who it is. A plain
+    /// `Endpoint::builder` here sends no `User-Agent`, which is what habilis-network
+    /// 0.9.3 changed: the identity comes from its builder, not from iroh.
+    #[tokio::test]
+    async fn the_relay_endpoint_sends_the_client_identity() {
+        assert_eq!(
+            user_agent_of_the_first_relay_request().await.as_deref(),
+            Some("agent-share/9.9.9")
+        );
     }
 }
