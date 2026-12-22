@@ -26,8 +26,8 @@ use xshell::Shell;
 
 use crate::TaskOutcome;
 use crate::bench::browser::{
-    Browser, await_window, clear_cache, close_page, evaluate, evaluate_in, js_string, reload,
-    start_dev_server,
+    Browser, await_window, clear_cache, close_page, evaluate, evaluate_in, history_back, js_string,
+    navigate, reload, start_dev_server,
 };
 use crate::bench::proc::{
     Lines, Proc, Res, TempDir, run_capture, spawn_piped, spawn_piped_with_stderr,
@@ -395,6 +395,14 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "goodbye-reload",
         run: cell_goodbye_reload,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
+    Cell {
+        name: "goodbye-bfcache",
+        run: cell_goodbye_bfcache,
         producer: Peer::Native,
         consumer: Peer::Web,
         transport: Transport::Dynamic,
@@ -2561,6 +2569,81 @@ fn cell_goodbye_reload(ctx: &Ctx<'_>) -> Res<()> {
         missed.join("; ")
     )
     .into())
+}
+
+/// How long the tab stays away. It is longer than the alive timeout of the mesh
+/// (90 to 100 s), so the producer drops the key of a tab that sent no frame.
+const BFCACHE_AWAY: Duration = Duration::from_secs(120);
+
+/// How long a restored page has to show again on the producer.
+const BFCACHE_RECOVERY: Duration = Duration::from_secs(60);
+
+/// A page that goes into the back/forward cache and comes back must be on the
+/// producer's roster again, and its listing must still show.
+///
+/// The `pagehide` handler keeps the mesh of a page that is cached (`persisted`).
+/// A frozen page sends no frame, so the producer drops its key at the alive
+/// timeout. The row is a measurement of what Chrome does, in three steps: a
+/// marker in the page tells whether the page was restored from the cache or
+/// loaded again, the producer log tells when the key left, and the roster tells
+/// whether the restored page came back by itself.
+fn cell_goodbye_bfcache(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+    let _browser = Browser::launch(ctx.folder, &target)?;
+    wait_for_listing()?;
+    wait_for_mesh_count(&mut lines, 0, 1, CONNECT_TIMEOUT)?;
+    evaluate_in(
+        ctx.folder,
+        "(() => { window.__bfMarker = 'kept'; window.__shows = []; \
+         addEventListener('pageshow', (event) => window.__shows.push(event.persisted)); \
+         return 'armed'; })()",
+    )?;
+
+    let away = lines.mark();
+    navigate(ctx.folder, "about:blank")?;
+    let started = Instant::now();
+    let mut dropped_after = None;
+    while started.elapsed() < BFCACHE_AWAY {
+        if dropped_after.is_none() && mesh_counts(&lines.since(away)).contains(&0) {
+            dropped_after = Some(started.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let back = lines.mark();
+    history_back(ctx.folder)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let seen = evaluate_in(
+        ctx.folder,
+        "JSON.stringify({ marker: window.__bfMarker ?? null, shows: window.__shows ?? null })",
+    )?;
+    let restored = seen.contains("\"marker\":\"kept\"");
+    let dropped = dropped_after.map_or_else(
+        || format!("the producer kept the key for {} s", BFCACHE_AWAY.as_secs()),
+        |after| format!("the producer dropped the key after {} s", after.as_secs()),
+    );
+    if !restored {
+        producer.interrupt();
+        return Err(format!(
+            "NOT RESTORED: the page was loaded again, not taken from the cache ({seen}); {dropped}"
+        )
+        .into());
+    }
+    let recovery = wait_for_mesh_count(&mut lines, back, 1, BFCACHE_RECOVERY);
+    let listing = wait_for_listing();
+    producer.interrupt();
+    if let Err(error) = recovery {
+        return Err(format!(
+            "RESTORED but not on the roster again within {} s ({error}); {dropped}",
+            BFCACHE_RECOVERY.as_secs()
+        )
+        .into());
+    }
+    listing.map_err(|error| format!("RESTORED and on the roster, but no listing: {error}"))?;
+    output::status("Restored", &format!("{seen}; {dropped}"));
+    Ok(())
 }
 
 /// A closed tab says goodbye from `pagehide`: the producer must show it gone

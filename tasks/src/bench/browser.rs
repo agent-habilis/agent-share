@@ -431,6 +431,34 @@ pub(crate) fn close_page(folder: &str) {
     drop(cdp::call(folder, "Page.close", &serde_json::json!({})));
 }
 
+/// Navigate the window keyed to `folder` to `url`, the way the address bar does.
+pub(crate) fn navigate(folder: &str, url: &str) -> Res<()> {
+    cdp::call(folder, "Page.navigate", &serde_json::json!({ "url": url }))?;
+    Ok(())
+}
+
+/// Press Back in the window keyed to `folder`.
+pub(crate) fn history_back(folder: &str) -> Res<()> {
+    let history = cdp::call(folder, "Page.getNavigationHistory", &serde_json::json!({}))?;
+    let current = history
+        .get("currentIndex")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("the navigation history has no current index")?;
+    let previous = usize::try_from(current)?
+        .checked_sub(1)
+        .ok_or("there is no entry to go back to")?;
+    let entry = history
+        .pointer(&format!("/entries/{previous}/id"))
+        .and_then(serde_json::Value::as_i64)
+        .ok_or("the previous history entry has no id")?;
+    cdp::call(
+        folder,
+        "Page.navigateToHistoryEntry",
+        &serde_json::json!({ "entryId": entry }),
+    )?;
+    Ok(())
+}
+
 /// Drop Chrome's HTTP cache for `folder`'s window. Best-effort, on purpose.
 ///
 /// A timeout here must not fail a cell. Measured across three full suites, this
