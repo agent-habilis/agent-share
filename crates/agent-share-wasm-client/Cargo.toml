@@ -29,10 +29,10 @@ agent-share-mount = { path = "../agent-share-mount" }
 # socket, the filesystem and multihop, none of which exist in a tab. What
 # remains is the whole node runtime — `setup_mesh` → `Node::spawn` → the event
 # loop — so a browser peer is the same peer a CLI runs, not a reduced stand-in.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451", default-features = false }
-habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451", features = ["web"] }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242", default-features = false }
+habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242", features = ["web"] }
 # For `ProtocolSet`, the type `SetupParams::with_protocols` takes.
-habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
+habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
 # NOTE: no iroh entries -- taken from `habilis_network::iroh` and
 # `habilis_network_protocol::iroh_base`, which this crate already depends on.
 anyhow = "1"
@@ -75,7 +75,7 @@ web-sys = { version = "0.3", features = [
 # tests. It grew up in this workspace and moved to `agent-habilis/habilis-network` at
 # v0.6.0; restated here rather than inherited because this workspace stands
 # alone. The tag must stay in step with the root workspace's.
-habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "8a5d643bfaf1d82924c63f3ea717b572b2b9c451" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
