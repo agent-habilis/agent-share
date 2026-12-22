@@ -40,15 +40,15 @@ rust-version = "1.100"
 # a path dep to a sibling checkout needed no round trip. habilis-network cuts tags
 # (vX.Y.Z); name the tag, never a raw rev, and keep it in step with
 # agent-gossip's.
-habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
-habilis-network-protocol = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242", default-features = false }
-habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
+habilis-network = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c" }
+habilis-network-protocol = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c", default-features = false }
+habilis-network-iroh-webrtc-transport = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c" }
 # For `ProtocolSet`, the type `SetupParams::with_protocols` takes; neither
 # `runtime` nor `net` re-exports it.
-habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
+habilis-network-iroh-transport-util = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c" }
 # The content-addressed chunk store, a member of the same monorepo since
 # v0.6.0 (it grew up in this repo under crates/habilis-network-chunks and moved).
-habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "d4befeb3b995a717cd8f8102877006796bcf8242" }
+habilis-network-chunks = { git = "https://github.com/agent-habilis/habilis-network", rev = "72245c8a64f4f2e29cc4001290951c6a4a26ce3c" }
 anyhow = "1"
 # NOTE: no `iroh` entry, and no `[patch.crates-io]` anywhere in this repo. The
 # iroh family is reached through `habilis_network::iroh` / `habilis_network_protocol::iroh_base`,
