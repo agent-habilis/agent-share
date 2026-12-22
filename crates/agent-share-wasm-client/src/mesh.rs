@@ -40,8 +40,9 @@ use habilis_network::protocol::{
     Nickname, TransportPolicy, UnlockError,
 };
 use habilis_network::runtime::{
-    CreateParams, GoodbyeHandle, InjectedEndpoint, JoinParams, LiveCount, Node, Resolved, SendError, SetupError,
-    SetupParams, SignalHandling, SliceError, derive_topic_mesh_with, setup_mesh,
+    CreateParams, GoodbyeHandle, InjectedEndpoint, JoinParams, LiveCount, Node, Resolved,
+    SendError, SetupError, SetupParams, SignalHandling, SliceError, derive_topic_mesh_with,
+    setup_mesh,
 };
 use habilis_network_iroh_transport_util::ProtocolSet;
 use wasm_bindgen::prelude::*;

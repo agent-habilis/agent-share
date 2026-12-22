@@ -1096,7 +1096,10 @@ impl ShareClient {
         // Synchronous, so they survive a teardown that eats the task below.
         // The `Left` goes first: it is the one frame that ends the presence
         // of this tab on every roster.
-        for peer in own.iter().chain(waiting.as_ref().map(|shared| &shared.peer)) {
+        for peer in own
+            .iter()
+            .chain(waiting.as_ref().map(|shared| &shared.peer))
+        {
             peer.goodbye();
         }
         if let Some(waiting) = waiting.as_ref() {
