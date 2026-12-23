@@ -8,11 +8,11 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use anyhow::{Context, Result};
-use fofoca::iroh::address_lookup::memory::MemoryLookup;
-use fofoca::iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey,
+use habilis_network::iroh::{
+    Endpoint, RelayMode, SecretKey,
     endpoint::{PortmapperConfig, presets},
 };
+use habilis_network::net::direct::SignalAdmission;
 
 pub(crate) use self::relay::pinned_ladder;
 use crate::protocol::swarm::{LookupOpts, RelayChoice};
@@ -38,10 +38,31 @@ pub(crate) async fn build_endpoint(
     secret_key: Option<SecretKey>,
     bind_port: Option<u16>,
     alpns: Vec<Vec<u8>>,
-    webrtc: Option<fofoca_iroh_webrtc_transport::WebRtcHandle>,
+    webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
     // When true, strip IP/UDP transports so the endpoint cannot hole-punch
     // or upgrade off a relay path (used by the relay bench).
     clear_ip: bool,
+) -> Result<Endpoint> {
+    build_endpoint_with_admission(
+        lookups, secret_key, bind_port, alpns, webrtc, clear_ip, None,
+    )
+    .await
+}
+
+/// [`build_endpoint`] for an endpoint that joins a mesh.
+///
+/// The mesh enforces its direct-peer cap on `admission`, and refuses a table
+/// that no endpoint reports to. So the table is made before the endpoint and
+/// its connection hook is installed here, and the caller hands that same table
+/// to the mesh in `InjectedEndpoint`.
+pub(crate) async fn build_endpoint_with_admission(
+    lookups: &LookupOpts,
+    secret_key: Option<SecretKey>,
+    bind_port: Option<u16>,
+    alpns: Vec<Vec<u8>>,
+    webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
+    clear_ip: bool,
+    admission: Option<&SignalAdmission>,
 ) -> Result<Endpoint> {
     // A pinned key alone no longer means "beacon": a producer pins one so the
     // WebRTC transport can advertise the same identity the endpoint binds.
@@ -77,7 +98,8 @@ pub(crate) async fn build_endpoint(
         // rustls crypto provider. The mDNS / DHT address-lookups are
         // wired **after** bind (below) — in iroh 1.0 they live in
         // companion crates and need the bound endpoint's id.
-        Endpoint::builder(presets::Minimal).relay_mode(relay::relay_mode(&lookups.relay))
+        habilis_network::endpoint_builder(presets::Minimal)
+            .relay_mode(relay::relay_mode(&lookups.relay))
     };
 
     if let Some(secret_key) = secret_key {
@@ -101,6 +123,10 @@ pub(crate) async fn build_endpoint(
         // hole-punched IP path still wins; this only says the relay is a
         // rendezvous rather than a data path.
         builder = builder.path_selector(handle.path_selector());
+    }
+
+    if let Some(admission) = admission {
+        builder = builder.hooks(admission.connection_hook());
     }
 
     if clear_ip {
@@ -137,21 +163,17 @@ pub(crate) async fn build_endpoint(
     Ok(endpoint)
 }
 
-/// Register a peer's address so the endpoint can connect to it.
-///
-/// # Errors
-/// The endpoint has no memory address-lookup registered to add to.
-pub fn add_peer_addr(endpoint: &Endpoint, addr: EndpointAddr) -> Result<()> {
-    let lookup = MemoryLookup::new();
-    lookup.add_endpoint_info(addr);
-    endpoint.address_lookup()?.add(lookup);
-    tracing::debug!("registered a direct peer address with the endpoint");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{LookupOpts, build_endpoint};
+    use std::time::Duration;
+
+    use habilis_network::ClientIdentity;
+    use habilis_network::iroh::RelayUrl;
+    use habilis_network_iroh_webrtc_transport::test_override;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::{LookupOpts, RelayChoice, build_endpoint};
 
     // Binds the `Minimal`-based reachable branch (the default relay
     // ladder, no lookup wired) and the loopback all-off branch. mDNS
@@ -182,5 +204,77 @@ mod tests {
         .await
         .expect("endpoint with pinned relay ladder must bind");
         endpoint.close().await;
+    }
+
+    /// The `User-Agent` of the first request that a relay of ours gets from the
+    /// endpoint that `build_endpoint` makes.
+    ///
+    /// The relay is a bare socket on this machine: the request head is all the
+    /// test needs, so it answers nothing. The override makes the loopback relay
+    /// one of ours, as hn's own tests do.
+    async fn user_agent_of_the_first_relay_request() -> Option<String> {
+        let identity = ClientIdentity::new("agent-share", "9.9.9").expect("a valid identity");
+        let _set = test_override::set(Some(identity));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let url: RelayUrl = format!("http://{}/", listener.local_addr().expect("relay address"))
+            .parse()
+            .expect("the relay URL parses");
+        let lookups = LookupOpts {
+            mdns: false,
+            dht: false,
+            relay: RelayChoice::Custom(vec![url]),
+        };
+        let endpoint = build_endpoint(&lookups, None, None, Vec::new(), None, false)
+            .await
+            .expect("the endpoint binds");
+        // The relay probe (`GET /ping`) comes first and carries no identity;
+        // the request that opens the relay session is the `WebSocket` upgrade.
+        let upgrade = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept a dial");
+                let head = request_head(&mut stream).await;
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    return head;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        })
+        .await
+        .expect("the endpoint opens a relay session within 15 s");
+        endpoint.close().await;
+        upgrade.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("user-agent")
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    /// Read one request head, up to the blank line, from `stream`.
+    async fn request_head(stream: &mut tokio::net::TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// An endpoint that reaches a relay of ours says who it is. A plain
+    /// `Endpoint::builder` here sends no `User-Agent`, which is what habilis-network
+    /// 0.9.3 changed: the identity comes from its builder, not from iroh.
+    #[tokio::test]
+    async fn the_relay_endpoint_sends_the_client_identity() {
+        assert_eq!(
+            user_agent_of_the_first_relay_request().await.as_deref(),
+            Some("agent-share/9.9.9")
+        );
     }
 }

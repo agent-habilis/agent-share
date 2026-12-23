@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agent_share_mount::{OTHER_VERSION, refused_protocol};
 use agent_share_proto::PeerCard;
 use agent_share_proto::auth::ShareAuth;
 use agent_share_proto::authorship::SignedManifest;
@@ -11,10 +12,15 @@ use agent_share_proto::framing::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use fofoca::iroh::Endpoint;
-use fofoca::iroh::endpoint::{Connection, RecvStream, SendStream};
-use fofoca_chunks::{ChunkHash, ChunkMap};
-use fofoca_iroh_webrtc_transport::{IceConfig, WebRtcHandle};
+use habilis_network::iroh::Endpoint;
+use habilis_network::iroh::address_lookup::memory::MemoryLookup;
+use habilis_network::iroh::endpoint::ConnectionError;
+use habilis_network::iroh::endpoint::{Connection, RecvStream, SendStream};
+use habilis_network::net::{add_peer_addr, address_book};
+use habilis_network::runtime::InjectedEndpoint;
+use habilis_network_chunks::{ChunkHash, ChunkMap};
+use habilis_network_iroh_transport_util::ProtocolSet;
+use habilis_network_iroh_webrtc_transport::{IceConfig, WebRtcHandle};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use tokio::sync::Mutex;
 
@@ -22,15 +28,15 @@ use super::MountTicket;
 use super::mesh::ShareMesh;
 use super::nfs;
 use super::nfs::{ByteSource, RemoteFs, TreeIds, build_tree};
+use super::stop::Stop;
 use super::{
     MAX_CHUNK_MAP_BYTES, MAX_MANIFEST_BYTES, MOUNT_ALPN, OP_CHUNK, OP_CHUNK_MAP, OP_MANIFEST,
     OP_READ, OP_WATCH,
 };
 // The root type comes from the store, not from this crate: `agent-share` names
-// what `fofoca-blobs` verifies against rather than defining a second one.
+// what `habilis-network-chunks` verifies against rather than defining a second one.
 use super::{MountManifest, ReadStatus};
 use crate::file::wire::read_u32;
-use crate::lookup::{add_peer_addr, build_endpoint};
 
 /// How long to keep retrying the dial while the producer's address propagates
 /// (mDNS is instant on a LAN; the DHT fallback can take tens of seconds).
@@ -46,10 +52,10 @@ const SEEDER_CARDS_DEADLINE: Duration = Duration::from_secs(30);
 /// Matched on the application close code the producer chose
 /// ([`agent_share_proto::framing::CLOSE_UNAUTHORIZED`]) rather than on the
 /// reason string, which is a human label and not wire format.
-fn unauthorized_close(reason: &fofoca::iroh::endpoint::ConnectionError) -> bool {
+fn unauthorized_close(reason: &ConnectionError) -> bool {
     matches!(
         reason,
-        fofoca::iroh::endpoint::ConnectionError::ApplicationClosed(close)
+        ConnectionError::ApplicationClosed(close)
             if u64::from(close.error_code) == u64::from(agent_share_proto::framing::CLOSE_UNAUTHORIZED)
     )
 }
@@ -57,7 +63,7 @@ fn unauthorized_close(reason: &fofoca::iroh::endpoint::ConnectionError) -> bool 
 /// What a consumer is told when its password does not open the share.
 ///
 /// Deliberately says nothing about *who* refused. In the common case nobody
-/// did: `fofoca` compared the password against the verifier in the ticket's
+/// did: `habilis-network` compared the password against the verifier in the ticket's
 /// mesh id and ruled locally, with no producer involved — and a share is
 /// designed to outlive its producer, so naming one would be wrong more often
 /// than right. The older path, where a live producer closes the connection with
@@ -87,7 +93,7 @@ pub(super) fn redeem_auth(ticket: &MountTicket, password: Option<&str>) -> Resul
         ),
         (_, password) => Ok(Redeemed {
             auth: ShareAuth::new(&ticket.secret, password),
-            // The check. On a protected ticket carrying a mesh id, `fofoca`
+            // The check. On a protected ticket carrying a mesh id, `habilis-network`
             // stretches the password here and compares it against the verifier
             // the id holds — so a wrong one is named now, locally, rather than
             // after a dial that may have nobody to answer it.
@@ -143,6 +149,7 @@ pub(crate) async fn attach(
     webrtc_only: bool,
     password: Option<&str>,
 ) -> Result<()> {
+    let mut stopped = super::stop::listen().context("listening for signals")?;
     let ticket = MountTicket::decode(ticket)?;
     let webrtc_only = webrtc_only || relay_only(&ticket.addr);
     // Before the endpoint, before the dial: a ticket that wants a password we
@@ -154,7 +161,7 @@ pub(crate) async fn attach(
         auth,
         mesh: mesh_target,
     } = redeem_auth(&ticket, password)?;
-    let (endpoint, webrtc) = consumer_endpoint(&ticket, webrtc_only).await?;
+    let (endpoint, webrtc, shared, _book) = consumer_endpoint(&ticket, webrtc_only).await?;
     // The template every peer client is built from, and the address half of
     // the dead-origin bootstrap.
     let origin_ticket = ticket.clone();
@@ -171,17 +178,21 @@ pub(crate) async fn attach(
     // Created before the join because the join needs something to register, and
     // armed after the first read. **Reading is seeding**: from here on a mount
     // is a peer, not a client.
-    let seeder = agent_share_mount::Seeder::<fofoca_chunks::FsStore>::new();
+    let seeder = agent_share_mount::Seeder::<habilis_network_chunks::DiskStore>::new();
     let mut mesh_task = Some(tokio::spawn(join_share_mesh(MeshJoin {
         target: mesh_target,
-        endpoint: endpoint.clone(),
-        webrtc: webrtc.clone(),
+        shared,
         webrtc_only,
         seeder: seeder.clone(),
         auth,
     })));
     let mut share_mesh: Option<Option<ShareMesh>> = None;
-    let (manifest, envelope) = match client.fetch_signed_manifest().await {
+    // With the origin down this waits up to the discovery deadline, which is
+    // the startup wait a stop signal most often lands in.
+    let Some(fetched) = unless_stopped(&mut stopped, client.fetch_signed_manifest()).await else {
+        return stop_before_mount(mesh_task, &endpoint).await;
+    };
+    let (manifest, envelope) = match fetched {
         Ok(signed) => (MountManifest::decode(&signed.manifest)?, signed.encode()),
         // The producer refused the credential outright. Nothing else can go
         // right after that — the mesh is derived from the same token, so the
@@ -196,36 +207,18 @@ pub(crate) async fn attach(
         // `--transport webrtc` is exempt: it pins the lane for tests, and the
         // seeder path rides iroh's own transports.
         Err(origin_error) if !webrtc_only => {
-            let mesh = match mesh_task.take() {
-                Some(task) => task.await.unwrap_or(None),
-                None => None,
-            };
-            let (manifest, envelope) = bootstrap_from_seeders(
-                mesh.as_ref(),
-                &endpoint,
-                &origin_ticket,
+            let fallback = SeederFallback {
+                mesh_task: mesh_task.take(),
+                endpoint: &endpoint,
+                origin_ticket: &origin_ticket,
                 auth,
-                &origin_error,
-            )
-            .await
-            // The cost of having no offline verifier: with the origin down,
-            // "wrong password" and "share is gone" produce the same silence,
-            // because a wrong password derives a mesh id nobody else is on.
-            // Say both rather than pick one.
-            // No password hedge when the ticket carried a mesh id: the password
-            // was ruled on locally before the dial, so reaching here means it
-            // was right and the share is simply unreachable. A protected ticket
-            // *without* an id — minted before that field existed — had nothing
-            // local to check, so there the password is still a candidate.
-            .map_err(|error| {
-                if auth.password_protected() && origin_ticket.mesh_id.is_none() {
-                    error.context(
-                        "the password may be wrong, or the share may no longer be available",
-                    )
-                } else {
-                    error
-                }
-            })?;
+                origin_error: &origin_error,
+            };
+            let Some((manifest, envelope, mesh)) =
+                manifest_from_seeders(fallback, &mut stopped).await?
+            else {
+                return Ok(());
+            };
             share_mesh = Some(mesh);
             (manifest, envelope)
         }
@@ -275,7 +268,13 @@ pub(crate) async fn attach(
         }
     });
 
+    if !no_mount {
+        super::stop::set_mounted(Some(&mountpoint));
+    }
     let mounted = mount_and_report(nfs_port, &mountpoint, file_count, no_mount, json).await;
+    if !mounted {
+        super::stop::set_mounted(None);
+    }
 
     // The join has been running since before the manifest fetch; this — after
     // the mount is up and reported — is simply where its result is first
@@ -288,6 +287,7 @@ pub(crate) async fn attach(
         },
     };
     let share_mesh = share_mesh.map(Arc::new);
+    let mut serving_updates = None;
     if let Some(mesh) = &share_mesh {
         mesh.set_tree(tree_fingerprint).await;
         mesh.spawn_report(json);
@@ -298,27 +298,134 @@ pub(crate) async fn attach(
         // republished on a timer rather than per chunk because it rides a CRDT
         // that keeps history, and a large file must not produce one revision
         // per 64 KiB.
-        spawn_serving_updates(Arc::clone(&source_set), Arc::clone(mesh));
+        serving_updates = Some(spawn_serving_updates(
+            Arc::clone(&source_set),
+            Arc::clone(mesh),
+        ));
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("waiting for Ctrl-C failed")?;
+    stopped.await.context("the signal listener ended")?;
     if mounted {
         unmount(&mountpoint).await;
+        super::stop::set_mounted(None);
     }
     // Before the endpoint closes: `Left` has to go out over it, and peers that
     // never hear it wait out a silence timeout counting us as present.
-    // `try_unwrap` because the serving updater holds the other reference: it
-    // runs until the process ends, so the goodbye is skipped only if that task
-    // is mid-publish, which is a race worth losing rather than blocking on.
-    if let Some(mesh) = share_mesh.and_then(|mesh| Arc::try_unwrap(mesh).ok()) {
-        mesh.leave().await;
-    }
+    leave_mesh(share_mesh, serving_updates).await;
     // Best-effort: leave nothing behind when the folder is empty / unused.
     let _ = std::fs::remove_dir(&mountpoint);
     endpoint.close().await;
     Ok(())
+}
+
+/// What the dead-origin path needs to fetch the manifest from a seeder.
+struct SeederFallback<'a> {
+    mesh_task: Option<tokio::task::JoinHandle<Option<ShareMesh>>>,
+    endpoint: &'a Endpoint,
+    origin_ticket: &'a MountTicket,
+    auth: ShareAuth,
+    origin_error: &'a anyhow::Error,
+}
+
+/// The origin is unreachable. Every holder of this link is on the mesh its
+/// token derives; a peer whose card vouches for the tree can serve the same
+/// manifest — frozen, since the origin alone may mutate it.
+///
+/// `Ok(None)` when a stop signal came first: the consumer has then already left the
+/// mesh and closed its endpoint, and the caller only has to return.
+async fn manifest_from_seeders(
+    fallback: SeederFallback<'_>,
+    stopped: &mut Stop,
+) -> Result<Option<(MountManifest, Vec<u8>, Option<ShareMesh>)>> {
+    let SeederFallback {
+        mesh_task,
+        endpoint,
+        origin_ticket,
+        auth,
+        origin_error,
+    } = fallback;
+    let mesh = match mesh_task {
+        Some(task) => task.await.unwrap_or(None),
+        None => None,
+    };
+    let bootstrap =
+        bootstrap_from_seeders(mesh.as_ref(), endpoint, origin_ticket, auth, origin_error);
+    let Some(bootstrapped) = unless_stopped(stopped, bootstrap).await else {
+        leave_and_close(mesh, endpoint).await?;
+        return Ok(None);
+    };
+    let (manifest, envelope) = bootstrapped
+        // The cost of having no offline verifier: with the origin down,
+        // "wrong password" and "share is gone" produce the same silence,
+        // because a wrong password derives a mesh id nobody else is on.
+        // Say both rather than pick one.
+        // No password hedge when the ticket carried a mesh id: the password
+        // was ruled on locally before the dial, so reaching here means it
+        // was right and the share is simply unreachable. A protected ticket
+        // *without* an id — minted before that field existed — had nothing
+        // local to check, so there the password is still a candidate.
+        .map_err(|error| {
+            if auth.password_protected() && origin_ticket.mesh_id.is_none() {
+                error.context("the password may be wrong, or the share may no longer be available")
+            } else {
+                error
+            }
+        })?;
+    Ok(Some((manifest, envelope, mesh)))
+}
+
+/// `work`'s result, or `None` when a stop signal comes first.
+///
+/// Boxed: the startup futures are large, and pinned inline they bloat
+/// `attach`'s future up to `main`.
+async fn unless_stopped<T>(stopped: &mut Stop, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = Box::pin(work);
+    tokio::select! {
+        done = &mut work => Some(done),
+        _ = &mut *stopped => None,
+    }
+}
+
+/// A stop signal before the mount: shut down as the normal path does.
+///
+/// The mesh join is awaited rather than dropped: it is a spawned task that
+/// runs on anyway, and dropping a half-built node drops its endpoints without
+/// closing them.
+async fn stop_before_mount(
+    mesh_task: Option<tokio::task::JoinHandle<Option<ShareMesh>>>,
+    endpoint: &Endpoint,
+) -> Result<()> {
+    let mesh = match mesh_task {
+        Some(task) => task.await.unwrap_or(None),
+        None => None,
+    };
+    leave_and_close(mesh, endpoint).await
+}
+
+/// Leave the mesh, if joined, then close the endpoint: `Left` has to go out
+/// over the endpoint before it closes.
+async fn leave_and_close(mesh: Option<ShareMesh>, endpoint: &Endpoint) -> Result<()> {
+    if let Some(mesh) = mesh {
+        mesh.leave().await;
+    }
+    endpoint.close().await;
+    Ok(())
+}
+
+/// The serving updater holds the other reference and never ends by itself, so
+/// it is stopped first; otherwise `try_unwrap` always fails and the goodbye is
+/// never sent.
+async fn leave_mesh(
+    share_mesh: Option<Arc<ShareMesh>>,
+    serving_updates: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(task) = serving_updates {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(mesh) = share_mesh.and_then(|mesh| Arc::try_unwrap(mesh).ok()) {
+        mesh.leave().await;
+    }
 }
 
 /// Bind the endpoint this consumer dials and meshes on, seeded with the
@@ -334,7 +441,7 @@ pub(crate) async fn attach(
 /// on. Since the relay never carries file data, that address is not something
 /// to dial but a signal: the producer is behind a data channel, so take the
 /// WebRTC lane without being told to.
-pub(crate) fn relay_only(addr: &fofoca::iroh::EndpointAddr) -> bool {
+pub(crate) fn relay_only(addr: &habilis_network::iroh::EndpointAddr) -> bool {
     addr.ip_addrs().next().is_none() && addr.relay_urls().next().is_some()
 }
 
@@ -347,29 +454,24 @@ pub(crate) fn relay_only(addr: &fofoca::iroh::EndpointAddr) -> bool {
 /// keeps its own UDP socket, so ICE is unaffected, and the relay stays for
 /// rendezvous.
 ///
+/// The returned book is the one address book of the endpoint, and it holds the
+/// producer address. A later address goes into it too.
+///
 /// # Errors
-/// The endpoint cannot bind, or the producer address is unusable.
+/// The endpoint cannot bind.
 pub(super) async fn consumer_endpoint(
     ticket: &MountTicket,
     webrtc_only: bool,
-) -> Result<(Endpoint, WebRtcHandle)> {
+) -> Result<(Endpoint, WebRtcHandle, InjectedEndpoint, MemoryLookup)> {
     let mut key_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut key_bytes);
-    let key = fofoca::iroh::SecretKey::from_bytes(&key_bytes);
-    let webrtc = WebRtcHandle::new(fofoca_iroh_webrtc_transport::WebRtcTransport::new(
-        key.public(),
-    ));
-    let endpoint = build_endpoint(
-        &ticket.lookups,
-        Some(key),
-        None,
-        Vec::new(),
-        Some(webrtc.clone()),
-        webrtc_only,
-    )
-    .await?;
-    add_peer_addr(&endpoint, ticket.addr.clone())?;
-    Ok((endpoint, webrtc))
+    let key = habilis_network::iroh::SecretKey::from_bytes(&key_bytes);
+    let (shared, webrtc) =
+        super::mesh::bind_shared(&ticket.lookups, key, Vec::new(), webrtc_only).await?;
+    let endpoint = shared.endpoint().clone();
+    let book = address_book(&endpoint);
+    add_peer_addr(&book, ticket.addr.clone());
+    Ok((endpoint, webrtc, shared, book))
 }
 
 /// Try the OS mount and report either outcome; `true` when it mounted.
@@ -423,8 +525,8 @@ async fn mount_and_report(
 /// with the manifest fetch, so it cannot borrow from `attach`'s stack.
 struct MeshJoin {
     target: super::mesh::ShareMeshTarget,
-    endpoint: Endpoint,
-    webrtc: WebRtcHandle,
+    /// The endpoint the mount dials on, shared with the mesh.
+    shared: InjectedEndpoint,
     webrtc_only: bool,
     /// What this mount serves to other peers.
     ///
@@ -433,7 +535,7 @@ struct MeshJoin {
     /// up — deliberately, so a slow relay never delays a share — so there is
     /// nothing to serve *yet* at this point, and a handle that arms itself
     /// later is how both facts stay true.
-    seeder: agent_share_mount::Seeder<fofoca_chunks::FsStore>,
+    seeder: agent_share_mount::Seeder<habilis_network_chunks::DiskStore>,
     auth: ShareAuth,
 }
 
@@ -454,21 +556,18 @@ struct MeshJoin {
 async fn join_share_mesh(join: MeshJoin) -> Option<ShareMesh> {
     let result = super::mesh::join(super::mesh::JoinOpts {
         target: join.target,
-        shared: fofoca::runtime::InjectedEndpoint {
-            endpoint: join.endpoint.clone(),
-            webrtc: join.webrtc.clone(),
-        },
+        shared: join.shared,
         // A consumer answers the mount protocol now. It used to answer no ALPN
         // of its own — "it dials the mount protocol, it does not serve it" —
         // but a mount keeps the chunks it reads, so it has bytes other peers
         // want and refusing to hand them over would waste the swarm.
-        protocols: vec![(
+        protocols: ProtocolSet::default().protocol(
             MOUNT_ALPN.to_vec(),
-            Box::new(super::handlers::MountHandler::new(
+            super::handlers::MountHandler::new(
                 join.auth,
                 super::source::NativeSource::Seeding(join.seeder),
-            )) as Box<dyn fofoca::iroh::protocol::DynProtocolHandler>,
-        )],
+            ),
+        ),
         role: super::mesh::Role::Consumer,
         // Both filled in by the mount once it has a manifest and has read
         // something — see `SourceSet::refresh_seeder`. Empty here is honest: at
@@ -478,11 +577,7 @@ async fn join_share_mesh(join: MeshJoin) -> Option<ShareMesh> {
         // Match the endpoint: `--transport webrtc` built it with IP cleared,
         // and a mesh advertising paths its endpoint does not have is a mesh
         // whose peers dial nowhere.
-        transports: if join.webrtc_only {
-            fofoca::net::TransportOpts::webrtc_only()
-        } else {
-            fofoca::net::TransportOpts::default()
-        },
+        transports: super::mesh::share_transports(join.webrtc_only),
     })
     .await;
     match result {
@@ -552,21 +647,17 @@ async fn bootstrap_from_seeders(
 
     let deadline = Instant::now() + SEEDER_CARDS_DEADLINE;
     let vouching: Vec<PeerCard> = loop {
-        let vouching: Vec<PeerCard> = book
-            .lock()
-            .ok()
-            .map(|cards| {
-                // Present peers only: a card left behind by a peer that has
-                // gone costs a dial that cannot be answered, and this loop is
-                // choosing who to reach rather than reading from anyone.
-                cards
-                    .present()
-                    .into_iter()
-                    .filter(|card| card.endpoint != local)
-                    .filter(|card| card.tree.is_some() && card.holds_something())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let vouching: Vec<PeerCard> = book.lock().ok().map_or_default(|cards| {
+            // Present peers only: a card left behind by a peer that has
+            // gone costs a dial that cannot be answered, and this loop is
+            // choosing who to reach rather than reading from anyone.
+            cards
+                .present()
+                .into_iter()
+                .filter(|card| card.endpoint != local)
+                .filter(|card| card.tree.is_some() && card.holds_something())
+                .collect()
+        });
         if !vouching.is_empty() {
             break vouching;
         }
@@ -610,7 +701,10 @@ async fn bootstrap_from_seeders(
 
     let mut refusals = Vec::new();
     for candidate in candidates {
-        let Ok(id) = candidate.endpoint.parse::<fofoca::iroh::EndpointId>() else {
+        let Ok(id) = candidate
+            .endpoint
+            .parse::<habilis_network::iroh::EndpointId>()
+        else {
             continue;
         };
         let ticket = MountTicket {
@@ -871,14 +965,16 @@ impl RemoteClient {
             &IceConfig::default(),
         ))
         .await?;
-        self.endpoint
-            .connect(addr, MOUNT_ALPN)
-            .await
-            .context("dial the mount ALPN over the WebRTC data channel")
+        match self.endpoint.connect(addr, MOUNT_ALPN).await {
+            Ok(conn) => Ok(conn),
+            Err(error) if refused_protocol(&error) => Err(anyhow::anyhow!(OTHER_VERSION)),
+            Err(error) => Err(anyhow::Error::from(error))
+                .context("dial the mount ALPN over the WebRTC data channel"),
+        }
     }
 
     #[cfg(test)]
-    pub(super) fn producer_addr(&self) -> fofoca::iroh::EndpointAddr {
+    pub(super) fn producer_addr(&self) -> habilis_network::iroh::EndpointAddr {
         self.ticket.addr.clone()
     }
 
@@ -924,6 +1020,9 @@ impl RemoteClient {
                 .await
             {
                 Ok(conn) => break conn,
+                Err(error) if refused_protocol(&error) => {
+                    return Err(anyhow::anyhow!(OTHER_VERSION));
+                }
                 Err(error) if start.elapsed() < discovery_deadline() => {
                     tracing::warn!(%error, "connect failed; retrying");
                     tokio::time::sleep(RETRY_DELAY).await;
@@ -1010,7 +1109,7 @@ impl RemoteClient {
         // The root is **recomputed** from the row and the size rather than
         // taken on trust, so a peer that sends a row and a root which disagree
         // is caught right here instead of at every later verification.
-        let map = ChunkMap::from_leaves(leaves, size)?;
+        let map = ChunkMap::build_tree(leaves, size)?;
         if map.root().as_bytes() != &root {
             bail!("a peer sent a chunk map whose root does not match its own addresses");
         }
@@ -1048,7 +1147,7 @@ impl RemoteClient {
         recv.read_exact(&mut bytes)
             .await
             .context("reading the chunk failed")?;
-        if fofoca_chunks::chunk_hash(&bytes) != address {
+        if habilis_network_chunks::chunk_hash(&bytes) != address {
             bail!("a peer answered {address} with bytes that address something else");
         }
         Ok(Some(bytes))
@@ -1380,7 +1479,10 @@ async fn run_quiet(program: &str, args: &[&std::ffi::OsStr]) -> bool {
 /// transfer's worth of edits. Nothing is lost by lagging — an under-stated card
 /// costs a peer one round trip, while an over-stated one sends readers to bytes
 /// that are not there.
-fn spawn_serving_updates(sources: Arc<super::sources::SourceSet>, mesh: Arc<ShareMesh>) {
+fn spawn_serving_updates(
+    sources: Arc<super::sources::SourceSet>,
+    mesh: Arc<ShareMesh>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last = None;
         loop {
@@ -1394,7 +1496,7 @@ fn spawn_serving_updates(sources: Arc<super::sources::SourceSet>, mesh: Arc<Shar
                 last = Some(next);
             }
         }
-    });
+    })
 }
 
 /// Where a mount keeps the chunks it reads.
@@ -1408,14 +1510,14 @@ fn spawn_serving_updates(sources: Arc<super::sources::SourceSet>, mesh: Arc<Shar
 /// `None` on any failure. A peer that cannot store still reads.
 fn open_chunk_store(
     token: &[u8; agent_share_proto::framing::SECRET_LEN],
-) -> Option<Arc<fofoca_chunks::FsStore>> {
+) -> Option<Arc<habilis_network_chunks::DiskStore>> {
     let mut name = String::with_capacity(16);
     for byte in &token[..8] {
         use std::fmt::Write as _;
         let _ = write!(name, "{byte:02x}");
     }
     let root = chunk_cache_dir()?.join(name);
-    match fofoca_chunks::FsStore::open(&root) {
+    match habilis_network_chunks::DiskStore::open(&root) {
         Ok(store) => Some(Arc::new(store)),
         Err(error) => {
             tracing::warn!(%error, path = %root.display(), "no chunk store; this mount will not seed");
@@ -1450,7 +1552,7 @@ mod tests {
     /// because the relay does not carry file data.
     #[test]
     fn a_ticket_with_no_ip_address_is_relay_only() {
-        use fofoca::iroh::{EndpointAddr, SecretKey, TransportAddr};
+        use habilis_network::iroh::{EndpointAddr, SecretKey, TransportAddr};
 
         let id = SecretKey::from_bytes(&[4u8; 32]).public();
         let tab = EndpointAddr::from_parts(
@@ -1522,7 +1624,7 @@ mod tests {
         /// test below looks at.
         fn ticket_for(author: Option<[u8; 32]>) -> MountTicket {
             MountTicket {
-                addr: fofoca::iroh::EndpointAddr::from_parts(
+                addr: habilis_network::iroh::EndpointAddr::from_parts(
                     SecretKey::from_bytes(&[1u8; 32]).public(),
                     [],
                 ),

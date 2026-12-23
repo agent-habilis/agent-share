@@ -11,7 +11,7 @@
 //! something that broke, or guards an invariant whose violation would be
 //! silent. `docs/testing.md` says which lane covers what, and why.
 //!
-//! Not part of `cargo task ci`: it needs `agent-browse`, a built wasm, and the
+//! Not part of `cargo task ci`: it needs Chrome for Testing, a built wasm, and the
 //! network — a browser reaches a native producer by brokering JSEP over the
 //! iroh relay before any direct path exists. A missing prerequisite yields a
 //! **skipped cell naming the reason**, never a quiet pass, which is the rule
@@ -19,17 +19,19 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use xshell::Shell;
 
 use crate::TaskOutcome;
 use crate::bench::browser::{
-    Browser, await_window, clear_cache, evaluate, evaluate_in, js_string, run_browse,
-    start_dev_server,
+    Browser, await_window, clear_cache, close_page, evaluate, evaluate_in, history_back, js_string,
+    navigate, reload, start_dev_server,
 };
-use crate::bench::proc::{Proc, Res, TempDir, run_capture, spawn_piped};
+use crate::bench::proc::{
+    Lines, Proc, Res, TempDir, run_capture, spawn_piped, spawn_piped_with_stderr,
+};
 use crate::bench::reap;
 use crate::util::{self, output};
 
@@ -390,7 +392,38 @@ const CELLS: &[Cell] = &[
         transport: Transport::Dynamic,
         precheck: Some(webmcp_unavailable),
     },
+    Cell {
+        name: "goodbye-reload",
+        run: cell_goodbye_reload,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
+    Cell {
+        name: "goodbye-bfcache",
+        run: cell_goodbye_bfcache,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
+    Cell {
+        name: "goodbye-close",
+        run: cell_goodbye_close,
+        producer: Peer::Native,
+        consumer: Peer::Web,
+        transport: Transport::Dynamic,
+        precheck: None,
+    },
 ];
+
+/// Rows that `all` leaves out. They run only when asked for by name.
+///
+/// A goodbye row repeats a browser round 15 times and counts how often the
+/// producer saw the tab leave in time, so it takes minutes and is a
+/// measurement before it is a gate.
+const OPT_IN_PREFIX: &str = "goodbye-";
 
 pub(crate) fn run(sh: &Shell, cells: &str) -> TaskOutcome {
     reap::reap_stale();
@@ -452,7 +485,10 @@ pub(crate) fn run(sh: &Shell, cells: &str) -> TaskOutcome {
 /// must never invent.
 fn select(cells: &str) -> Res<Vec<&'static Cell>> {
     if cells.trim() == "all" {
-        return Ok(CELLS.iter().collect());
+        return Ok(CELLS
+            .iter()
+            .filter(|cell| !cell.name.starts_with(OPT_IN_PREFIX))
+            .collect());
     }
     cells
         .split(',')
@@ -496,12 +532,8 @@ fn select(cells: &str) -> Res<Vec<&'static Cell>> {
 
 /// The first prerequisite that is not met, if any.
 fn missing_prerequisite(root: &Path) -> Option<String> {
-    if Command::new("agent-browse")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return Some("agent-browse is not installed".to_owned());
+    if let Err(reason) = crate::bench::cdp::chrome_binary() {
+        return Some(reason);
     }
     if !root.join(crate::bench::WASM_ARTIFACT).exists() {
         return Some("the wasm client is missing — run `cargo task web-wasm`".to_owned());
@@ -718,35 +750,13 @@ impl Page {
         let (producer, ticket) = serve(ctx.binary, dir.path(), password)?;
 
         let target = format!("{}app/files/{ticket}{query}", ctx.url);
-        run_browse(&["launch", "--headless", ctx.folder, &target])?;
-        reap::track_browser(ctx.folder);
-        let browser = Browser::new(ctx.folder.to_owned());
-
-        // Before any CDP: an unready window answers neither, and the two calls
-        // below used to be the first thing aimed at it. See `await_window`.
-        await_window(ctx.folder)?;
+        // `launch` waits until the window answers, before any CDP call.
+        let browser = Browser::launch(ctx.folder, &target)?;
 
         clear_cache(ctx.folder);
-        run_browse(&[
-            "cdp",
-            "Page.reload",
-            "{\"ignoreCache\":true}",
-            "--folder",
-            ctx.folder,
-        ])?;
-        // Readiness, not optimism. `launch` returning does not mean the window
-        // is drivable, and without this the first evaluate sometimes came back
-        // `no window for this folder` — which reads as a browser that was never
-        // started rather than one that was not ready yet.
-        run_browse(&[
-            "wait",
-            "--selector",
-            "body",
-            "--timeout",
-            "60000",
-            "--folder",
-            ctx.folder,
-        ])?;
+        reload(ctx.folder, true)?;
+        // Readiness, not optimism: the reload starts a new document.
+        await_window(ctx.folder)?;
 
         let page = Self {
             _browser: browser,
@@ -777,7 +787,7 @@ impl Page {
 /// Install the in-page instrumentation, before anything can go wrong.
 ///
 /// A free function rather than a method on [`Page`]: `evaluate` addresses
-/// whichever window `agent-browse` finds for the folder, so nothing here is
+/// whichever window the folder key names, so nothing here is
 /// scoped to a particular `Page` value and pretending otherwise would be a
 /// small lie about what is being driven.
 ///
@@ -1153,7 +1163,7 @@ fn cell_password_native_spurious(ctx: &Ctx<'_>) -> Res<()> {
 
 /// A mirror of a protected share, re-served without the password.
 ///
-/// The documented degradation: `fofoca` gates every mesh derivation behind the
+/// The documented degradation: `habilis-network` gates every mesh derivation behind the
 /// stretched password key, so such a copy cannot join the share's mesh. It must
 /// still *serve* — the token in its sidecar opens the mount protocol — because
 /// serving nothing would be the worse trade. Asserted from the outside: a fresh
@@ -1284,7 +1294,7 @@ fn cell_password_web_persist(ctx: &Ctx<'_>) -> Res<()> {
     click("Open share")?;
     wait_for_listing()?;
 
-    run_browse(&["cdp", "Page.reload", "{}", "--folder", ctx.folder])?;
+    reload(ctx.folder, false)?;
     await_window(ctx.folder)?;
     // Straight back to the listing. If the gate returns, the tab forgot.
     wait_for_listing()?;
@@ -1300,6 +1310,11 @@ fn cell_password_web_persist(ctx: &Ctx<'_>) -> Res<()> {
     }
     page.finish()
 }
+
+/// How long the node CLI has to exit on its own. A download takes about 4 s;
+/// a CLI that leaves a link or a timer open stays up for 30 s or more, so a
+/// bound of 20 s tells the two apart.
+const NODE_EXIT_BOUND: Duration = Duration::from_secs(20);
 
 /// `npx agent-share <ticket> --password` — the third client.
 ///
@@ -1317,8 +1332,11 @@ fn cell_password_node_cli(ctx: &Ctx<'_>) -> Res<()> {
     cmd.arg(&cli)
         .arg(&ticket)
         .arg(dest.path())
-        .args(["--password", PASSWORD]);
-    let ok = run_capture(cmd, "e2e node consumer", NATIVE_TIMEOUT)?;
+        .args(["--password", PASSWORD])
+        // An inherited stdin changes whether the CLI exits: from a closed pipe
+        // it did, from /dev/null it did not. Fix it so the row means one thing.
+        .stdin(Stdio::null());
+    let ok = run_capture(cmd, "e2e node consumer", NODE_EXIT_BOUND)?;
 
     let wrong_dest = TempDir::new("e2e-node-wrong")?;
     let mut wrong_cmd = Command::new("node");
@@ -1326,7 +1344,8 @@ fn cell_password_node_cli(ctx: &Ctx<'_>) -> Res<()> {
         .arg(&cli)
         .arg(&ticket)
         .arg(wrong_dest.path())
-        .args(["--password", "not-the-password"]);
+        .args(["--password", "not-the-password"])
+        .stdin(Stdio::null());
     let wrong = run_capture(wrong_cmd, "e2e node consumer (wrong)", NATIVE_TIMEOUT)?;
     producer.interrupt();
 
@@ -1509,15 +1528,15 @@ fn web_producer_over(
 
 /// A second window's folder key.
 ///
-/// `agent-browse` gives one window per folder and keys its profile by that
-/// path, so a second peer needs a second real directory — and the separate
-/// profile is the point, not a side effect: one shared `IndexedDB` would let
+/// A window is keyed by a folder string and gets its own Chrome profile, so a
+/// second peer needs a second key — and the separate profile is the point, not
+/// a side effect: one shared `IndexedDB` would let
 /// the "fresh" consumer serve itself from its own chunk store and pass a
 /// propagation test while proving nothing.
 ///
-/// `target/` rather than a source directory, because the bare `evaluate` drives
-/// whatever window matches the *current* directory: pick somewhere a person
-/// might plausibly run `cargo task e2e` from and the two windows trade places.
+/// `target/` rather than the repo root, because the bare `evaluate` drives the
+/// window keyed to the repo root: use the same key and the two windows trade
+/// places.
 fn second_folder() -> String {
     util::repo_root().join("target").display().to_string()
 }
@@ -1566,11 +1585,7 @@ fn wait_for_true_at(
 
 /// [`open_window`], against an explicit folder, for a cell that runs two peers.
 fn open_window_in(folder: &str, target: &str) -> Res<Browser> {
-    run_browse(&["launch", "--headless", folder, target])?;
-    reap::track_browser(folder);
-    let browser = Browser::new(folder.to_owned());
-    await_window(folder)?;
-    Ok(browser)
+    Browser::launch(folder, target)
 }
 
 /// Launch a headless window on `target` and wait for it to be drivable.
@@ -1734,7 +1749,7 @@ fn run_webmcp(body: &str) -> Res<()> {
               return {{}};
             }}
             const raw = await document.modelContext.executeTool(
-              tools[name], JSON.stringify(args ?? {{}}),
+              tools[name], args ?? {{}},
             );
             return typeof raw === 'string' ? JSON.parse(raw) : raw;
           }};
@@ -1766,21 +1781,19 @@ fn run_webmcp(body: &str) -> Res<()> {
 /// found. Reported as a skip only where the version alone already settles it.
 fn webmcp_unavailable() -> Option<String> {
     let Some(reported) = crate::bench::chrome_version() else {
-        return Some("agent-browse reports no Chrome version".to_owned());
+        return Some("no Chrome version: Chrome for Testing is not available".to_owned());
     };
     let major = reported
         .split('.')
         .next()
         .and_then(|major| major.parse::<u32>().ok());
     let Some(major) = major else {
-        return Some(format!(
-            "agent-browse reports an unreadable Chrome version: {reported}"
-        ));
+        return Some(format!("an unreadable Chrome version: {reported}"));
     };
     if major < WEBMCP_MIN_CHROME {
         return Some(format!(
             "Chrome {major} has no WebMCP — {WEBMCP_MIN_CHROME}+ is needed \
-             (agent-browse chrome install --execute)"
+             (set CHROME_FOR_TESTING to a newer Chrome for Testing)"
         ));
     }
     None
@@ -2253,10 +2266,7 @@ fn cell_password_no_producer(ctx: &Ctx<'_>) -> Res<()> {
     producer.interrupt();
 
     let target = format!("{}app/files/{ticket}", ctx.url);
-    run_browse(&["launch", "--headless", ctx.folder, &target])?;
-    reap::track_browser(ctx.folder);
-    let _browser = Browser::new(ctx.folder.to_owned());
-    await_window(ctx.folder)?;
+    let _browser = Browser::launch(ctx.folder, &target)?;
 
     wait_for_true(
         "/Password required/.test(document.body.innerText)",
@@ -2458,4 +2468,237 @@ fn cell_webmcp_activity(ctx: &Ctx<'_>) -> Res<()> {
     )?;
 
     page.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Goodbye: a closed or reloaded tab must be seen leaving
+// ---------------------------------------------------------------------------
+
+/// Rounds per goodbye row. Every round must pass.
+const GOODBYE_ROUNDS: usize = 15;
+
+/// How long the producer has to show a tab gone after the tab says goodbye.
+///
+/// The producer prints its peer count once a second, so a delivered `Left`
+/// shows within 1 s plus the print. A tab that never delivered it is dropped on
+/// a timeout that is far longer than this.
+const GOODBYE_BOUND: Duration = Duration::from_secs(4);
+
+/// Serve a fixture and keep the producer's own output, which carries the peer
+/// counts. The JSON mode of [`serve`] is silent about them.
+fn serve_reporting(binary: &str, dir: &Path) -> Res<(Proc, Lines, String)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("serve").arg(dir);
+    let (producer, mut lines) = spawn_piped_with_stderr(cmd, "e2e goodbye producer")?;
+    let Some(line) = lines.wait_for("Mount", Duration::from_mins(1)) else {
+        return Err(format!(
+            "the producer never printed a mount line; output was:\n{}",
+            lines.transcript()
+        )
+        .into());
+    };
+    let ticket = line
+        .split_whitespace()
+        .skip_while(|word| *word != "agent-share")
+        .nth(1)
+        .ok_or_else(|| format!("no ticket in the producer's line: {line}"))?
+        .to_owned();
+    Ok((producer, lines, ticket))
+}
+
+/// The producer's last word on how many peers are on the mesh, from `lines`.
+fn mesh_counts(lines: &[String]) -> Vec<usize> {
+    lines
+        .iter()
+        .filter(|line| line.contains("Peers"))
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let at = words.iter().position(|word| *word == "Peers")?;
+            words.get(at + 1)?.parse().ok()
+        })
+        .collect()
+}
+
+/// Wait until the producer reports `want` peers, in a line after `mark`.
+fn wait_for_mesh_count(lines: &mut Lines, mark: usize, want: usize, timeout: Duration) -> Res<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if mesh_counts(&lines.since(mark)).contains(&want) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the producer never reported {want} peer(s); it said {:?}",
+                mesh_counts(&lines.since(mark))
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A reloaded tab says goodbye from `pagehide`: the producer must never count
+/// the old tab and the new one together.
+fn cell_goodbye_reload(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+    let _browser = Browser::launch(ctx.folder, &target)?;
+    wait_for_listing()?;
+    wait_for_mesh_count(&mut lines, 0, 1, CONNECT_TIMEOUT)?;
+
+    let mut missed = Vec::new();
+    for round in 1..=GOODBYE_ROUNDS {
+        let mark = lines.mark();
+        reload(ctx.folder, false)?;
+        await_window(ctx.folder)?;
+        wait_for_listing()?;
+        std::thread::sleep(GOODBYE_BOUND);
+        let counts = mesh_counts(&lines.since(mark));
+        if counts.iter().any(|count| *count > 1) {
+            missed.push(format!("round {round}: counts {counts:?}"));
+        }
+    }
+    producer.interrupt();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the old tab was still counted after a reload in {} of {GOODBYE_ROUNDS} rounds: {}",
+        missed.len(),
+        missed.join("; ")
+    )
+    .into())
+}
+
+/// How long the tab stays away. It is longer than the alive timeout of the mesh
+/// (90 to 100 s), so the producer drops the key of a tab that sent no frame.
+const BFCACHE_AWAY: Duration = Duration::from_secs(120);
+
+/// How long a restored page has to show again on the producer.
+const BFCACHE_RECOVERY: Duration = Duration::from_secs(60);
+
+/// A page that goes into the back/forward cache and comes back must be on the
+/// producer's roster again, and its listing must still show.
+///
+/// The `pagehide` handler keeps the mesh of a page that is cached (`persisted`).
+/// A frozen page sends no frame, so the producer drops its key at the alive
+/// timeout. The row is a measurement of what Chrome does, in three steps: a
+/// marker in the page tells whether the page was restored from the cache or
+/// loaded again, the producer log tells when the key left, and the roster tells
+/// whether the restored page came back by itself.
+fn cell_goodbye_bfcache(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+    let _browser = Browser::launch(ctx.folder, &target)?;
+    wait_for_listing()?;
+    wait_for_mesh_count(&mut lines, 0, 1, CONNECT_TIMEOUT)?;
+    evaluate_in(
+        ctx.folder,
+        "(() => { window.__bfMarker = 'kept'; window.__shows = []; \
+         addEventListener('pageshow', (event) => window.__shows.push(event.persisted)); \
+         return 'armed'; })()",
+    )?;
+
+    let away = lines.mark();
+    navigate(ctx.folder, "about:blank")?;
+    let started = Instant::now();
+    let mut dropped_after = None;
+    while started.elapsed() < BFCACHE_AWAY {
+        if dropped_after.is_none() && mesh_counts(&lines.since(away)).contains(&0) {
+            dropped_after = Some(started.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let back = lines.mark();
+    history_back(ctx.folder)?;
+    await_window(ctx.folder)?;
+    std::thread::sleep(Duration::from_secs(2));
+    let seen = evaluate_in(
+        ctx.folder,
+        "JSON.stringify({ marker: window.__bfMarker ?? null, shows: window.__shows ?? null })",
+    )?;
+    let restored = seen.contains("\"marker\":\"kept\"");
+    let dropped = dropped_after.map_or_else(
+        || format!("the producer kept the key for {} s", BFCACHE_AWAY.as_secs()),
+        |after| format!("the producer dropped the key after {} s", after.as_secs()),
+    );
+    if !restored {
+        producer.interrupt();
+        return Err(format!(
+            "NOT RESTORED: the page was loaded again, not taken from the cache ({seen}); {dropped}"
+        )
+        .into());
+    }
+    let recovery = wait_for_mesh_count(&mut lines, back, 1, BFCACHE_RECOVERY);
+    let listing = wait_for_listing();
+    producer.interrupt();
+    if let Err(error) = recovery {
+        return Err(format!(
+            "RESTORED but not on the roster again within {} s ({error}); {dropped}",
+            BFCACHE_RECOVERY.as_secs()
+        )
+        .into());
+    }
+    listing.map_err(|error| format!("RESTORED and on the roster, but no listing: {error}"))?;
+    output::status("Restored", &format!("{seen}; {dropped}"));
+    Ok(())
+}
+
+/// A closed tab says goodbye from `pagehide`: the producer must show it gone
+/// within [`GOODBYE_BOUND`].
+fn cell_goodbye_close(ctx: &Ctx<'_>) -> Res<()> {
+    let (dir, _) = make_share(0)?;
+    let (mut producer, mut lines, ticket) = serve_reporting(ctx.binary, dir.path())?;
+    let target = format!("{}app/files/{ticket}", ctx.url);
+
+    let mut missed = Vec::new();
+    for round in 1..=GOODBYE_ROUNDS {
+        let opened = lines.mark();
+        let browser = Browser::launch(ctx.folder, &target)?;
+        wait_for_listing()?;
+        wait_for_mesh_count(&mut lines, opened, 1, CONNECT_TIMEOUT)
+            .map_err(|error| format!("round {round}: {error}"))?;
+        let mark = lines.mark();
+        close_page(ctx.folder);
+        let gone = wait_for_mesh_count(&mut lines, mark, 0, GOODBYE_BOUND).is_ok();
+        if !gone {
+            missed.push(format!(
+                "round {round}: counts {:?}",
+                mesh_counts(&lines.since(mark))
+            ));
+        }
+        drop(browser);
+        // Let the producer settle on zero before the next tab arrives.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    producer.interrupt();
+    if missed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "a closed tab was still counted after {} s in {} of {GOODBYE_ROUNDS} rounds: {}",
+        GOODBYE_BOUND.as_secs(),
+        missed.len(),
+        missed.join("; ")
+    )
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mesh_counts;
+
+    #[test]
+    fn mesh_counts_reads_the_peer_lines_and_nothing_else() {
+        let lines = [
+            "     Serving /tmp/share".to_owned(),
+            "       Peers 1 on mesh (1 reading) · 0 direct".to_owned(),
+            "       Peers 0 on mesh · 0 direct".to_owned(),
+            "       Peers 2 on mesh (2 reading) · 1 direct".to_owned(),
+        ];
+        assert_eq!(mesh_counts(&lines), vec![1, 0, 2]);
+    }
 }

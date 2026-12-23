@@ -97,7 +97,7 @@ enum Task {
         tag: String,
     },
     /// Drive the web app in a headless browser against a real producer. Not in
-    /// the gate: it needs `agent-browse`, a built wasm and the network, and a
+    /// the gate: it needs Chrome for Testing, a built wasm and the network, and a
     /// missing prerequisite is reported as a skip rather than a pass. See
     /// `docs/testing.md`.
     E2e {

@@ -130,6 +130,20 @@ impl Lines {
         None
     }
 
+    /// How many lines have arrived so far, for [`Self::since`].
+    pub(crate) fn mark(&mut self) -> usize {
+        while let Ok(line) = self.rx.try_recv() {
+            self.seen.push(line);
+        }
+        self.seen.len()
+    }
+
+    /// The lines that arrived after `mark`, oldest first.
+    pub(crate) fn since(&mut self, mark: usize) -> Vec<String> {
+        self.mark();
+        self.seen.get(mark..).unwrap_or_default().to_vec()
+    }
+
     /// Keep reading in the background, discarding what arrives.
     ///
     /// For a child that outlives the line the harness was waiting for. Dropping

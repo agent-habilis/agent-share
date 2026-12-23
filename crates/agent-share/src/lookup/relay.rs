@@ -3,7 +3,7 @@
 //! [`RelayChoice`] to an iroh [`RelayMode`]. The rung-selection/failover
 //! machinery (beacon-only) is not needed by mount.
 
-use fofoca::iroh::RelayMode;
+use habilis_network::iroh::RelayMode;
 
 use crate::protocol::swarm::RelayChoice;
 
@@ -45,8 +45,8 @@ pub(super) fn relay_mode(choice: &RelayChoice) -> RelayMode {
 /// The engine parses the list, not us: `relay_ladder` is `LazyLock`-cached and
 /// its `RelayUrl`s are `Arc`-backed, so this costs a clone rather than five
 /// URL parses per endpoint.
-pub(crate) fn pinned_ladder() -> Vec<fofoca::iroh::RelayUrl> {
-    fofoca::net::relay_ladder(&fofoca::protocol::RelayChoice::Pinned)
+pub(crate) fn pinned_ladder() -> Vec<habilis_network::iroh::RelayUrl> {
+    habilis_network::net::relay_ladder(&habilis_network::protocol::RelayChoice::Pinned).collect()
 }
 
 #[cfg(test)]
@@ -64,7 +64,15 @@ mod tests {
     fn a_pinned_endpoint_is_offered_our_relay() {
         let ladder = pinned_ladder();
         let ours = ladder.first().expect("the pinned ladder has rungs").clone();
-        assert_eq!(ours.host_str(), Some("relay.agent-habilis.com"));
+        assert_eq!(
+            ours.as_str(),
+            habilis_network::RENDEZVOUS_RELAY_LADDER[0]
+                .url()
+                .parse::<habilis_network::iroh::RelayUrl>()
+                .expect("a rung of the ladder is a relay URL")
+                .as_str(),
+            "rung 0 is the first rung of the ladder of habilis-network"
+        );
 
         let mut offered = relay_mode(&RelayChoice::Pinned)
             .relay_map()
@@ -81,7 +89,7 @@ mod tests {
     fn a_disabled_choice_names_no_relay() {
         let offered = relay_mode(&RelayChoice::Disabled)
             .relay_map()
-            .urls::<Vec<fofoca::iroh::RelayUrl>>();
-        assert!(offered.is_empty());
+            .urls::<Vec<habilis_network::iroh::RelayUrl>>();
+        assert!(offered.is_empty(), "{offered:?}");
     }
 }

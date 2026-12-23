@@ -1,7 +1,7 @@
 //! Share peer identity published on the mesh **meta** channel.
 //!
 //! All mesh/app metadata a peer wants others to see goes under
-//! `/peers/<nick>/card` via `broadcast_state_merge(Channel::Meta)`. Session-local
+//! `/peers/<key>/card` via `broadcast_state_merge(Channel::Meta)`. Session-local
 //! UI state (mount progress, ICE observations, wall-clock connected-for) stays
 //! out of the card.
 //!
@@ -45,7 +45,10 @@ pub const CARD_SERVING: &str = "serving";
 /// Card key for [`PeerCard::holding`].
 pub const CARD_HOLDING: &str = "holding";
 
-/// Structured identity written to `/peers/<nick>/card`.
+/// Card key for [`PeerCard::mount`].
+pub const CARD_MOUNT: &str = "mount";
+
+/// Structured identity written to `/peers/<key>/card`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerCard {
     pub endpoint: String,
@@ -90,6 +93,10 @@ pub struct PeerCard {
     /// invisible. Fall back to [`Self::serving`] being present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holding: Option<bool>,
+    /// The second endpoint id a browser tab dials mounts under, when it is not
+    /// [`Self::endpoint`]. It lets a reader count the two as one peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<String>,
 }
 
 impl PeerCard {
@@ -117,6 +124,7 @@ impl PeerCard {
             tree: None,
             serving: None,
             holding: None,
+            mount: None,
         }
     }
 
@@ -145,6 +153,13 @@ impl PeerCard {
         self
     }
 
+    /// Set the second id this peer dials mounts under. See [`Self::mount`].
+    #[must_use]
+    pub fn with_mount(mut self, mount: Option<String>) -> Self {
+        self.mount = mount;
+        self
+    }
+
     /// Whether this peer is worth dialling for bytes at all.
     ///
     /// The question every "is this a candidate source" filter is really asking,
@@ -162,7 +177,7 @@ impl PeerCard {
     }
 
     /// JSON object for the `card` field of a meta merge
-    /// (`{"peers":{nick:{"card": …}}}`).
+    /// (`{"card": …}`).
     #[must_use]
     pub fn to_card_value(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
@@ -194,6 +209,12 @@ impl PeerCard {
             map.insert(
                 CARD_ROLE.to_owned(),
                 serde_json::Value::String(role.clone()),
+            );
+        }
+        if let Some(mount) = &self.mount {
+            map.insert(
+                CARD_MOUNT.to_owned(),
+                serde_json::Value::String(mount.clone()),
             );
         }
         // Omitted rather than written as null when unknown, so a peer that has
@@ -267,6 +288,10 @@ impl PeerCard {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         let holding = value.get(CARD_HOLDING).and_then(serde_json::Value::as_bool);
+        let mount = value
+            .get(CARD_MOUNT)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         Some(Self {
             endpoint,
             app,
@@ -278,7 +303,42 @@ impl PeerCard {
             tree,
             serving,
             holding,
+            mount,
         })
+    }
+}
+
+/// The peers behind `sessions`, each counted once. See [`PeerCard::mount`].
+#[must_use]
+pub fn distinct_peers(
+    sessions: impl IntoIterator<Item = String>,
+    cards: &[PeerCard],
+) -> std::collections::HashSet<String> {
+    sessions
+        .into_iter()
+        .map(|id| peer_of(&id, cards).to_owned())
+        .collect()
+}
+
+/// The peer behind a session id: the id itself, unless one peer's card names it
+/// as its mount id. A card is signed by its author, but the ids in it are the
+/// author's own claim. So an id with its own card is never renamed, and an id
+/// that two peers claim is renamed for neither.
+#[must_use]
+pub fn peer_of<'a>(id: &'a str, cards: &'a [PeerCard]) -> &'a str {
+    if cards.iter().any(|card| card.endpoint == id) {
+        return id;
+    }
+    let mut claimers = cards
+        .iter()
+        .filter(|card| card.mount.as_deref() == Some(id));
+    let Some(first) = claimers.next() else {
+        return id;
+    };
+    if claimers.all(|card| card.endpoint == first.endpoint) {
+        &first.endpoint
+    } else {
+        id
     }
 }
 
@@ -415,5 +475,53 @@ mod tests {
         let parsed = PeerCard::from_card_value(&value).unwrap();
         assert_eq!(parsed, card);
         assert_eq!(parsed.client, "agent-share v0.1.0 (chrome, webrtc)");
+    }
+}
+
+#[cfg(test)]
+mod mount_id_tests {
+    use super::{PeerCard, distinct_peers};
+
+    fn card(endpoint: &str, mount: Option<&str>) -> PeerCard {
+        PeerCard::new(endpoint, "1", "browser", "webrtc", None).with_mount(mount.map(str::to_owned))
+    }
+
+    fn sessions(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_card_keeps_its_mount_id_over_the_meta_document() {
+        let sent = card("mesh-id", Some("mount-id"));
+        let read = PeerCard::from_card_value(&sent.to_card_value()).expect("a card");
+        assert_eq!(read.mount.as_deref(), Some("mount-id"));
+    }
+
+    #[test]
+    fn the_two_sessions_of_one_tab_count_once() {
+        let cards = [card("mesh-id", Some("mount-id"))];
+        assert_eq!(
+            distinct_peers(sessions(&["mesh-id", "mount-id"]), &cards).len(),
+            1
+        );
+        assert_eq!(distinct_peers(sessions(&["mount-id"]), &cards).len(), 1);
+    }
+
+    #[test]
+    fn a_mount_id_that_two_peers_claim_is_renamed_for_neither() {
+        let cards = [
+            card("liar", Some("mount-id")),
+            card("mesh-id", Some("mount-id")),
+        ];
+        assert_eq!(super::peer_of("mount-id", &cards), "mount-id");
+    }
+
+    #[test]
+    fn a_card_cannot_hide_another_peer_as_its_mount_id() {
+        let cards = [card("peer-a", Some("peer-b")), card("peer-b", None)];
+        assert_eq!(
+            distinct_peers(sessions(&["peer-a", "peer-b"]), &cards).len(),
+            2
+        );
     }
 }

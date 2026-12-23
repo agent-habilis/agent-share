@@ -49,6 +49,7 @@ pub use self::ticket::{
 pub mod auth;
 /// Who may change a share: the creator's signature over each manifest version.
 pub mod authorship;
+pub mod card_retry;
 pub mod client;
 pub mod framing;
 pub mod lookup;

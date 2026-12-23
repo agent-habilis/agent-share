@@ -20,28 +20,31 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_share_proto::PeerCard;
+use agent_share_proto::card_retry::{CardRefusal, CardRetry};
+use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
 use agent_share_proto::roster::{MetaEntry, Roster, entries_from_meta};
-use fofoca::embed::{
-    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SelfWriteGate,
-    SilentSink,
+use habilis_network::embed::{
+    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SilentSink,
 };
-use fofoca::net::TransportOpts;
-use fofoca::ops::{StateMergeParams, broadcast_state_merge};
-use fofoca::protocol::Password;
-use fofoca::protocol::{
-    Channel, DirectorySelection, JoinTarget, LookupOpts, MeshConfig, MeshName, Message, Nickname,
-    TransportPolicy,
+use habilis_network::net::{TransportHandles, TransportOpts};
+use habilis_network::ops::{MergeCtx, StateMergeParams, broadcast_state_merge};
+use habilis_network::protocol::Password;
+use habilis_network::protocol::{
+    AuthorKey, Authored, Channel, DirectorySelection, JoinTarget, LookupOpts, MeshConfig, MeshName,
+    Nickname, TransportPolicy, UnlockError,
 };
-use fofoca::runtime::{
-    CreateParams, InjectedEndpoint, JoinParams, Node, Resolved, SetupParams,
-    derive_topic_mesh_with, setup_mesh,
+use habilis_network::runtime::{
+    CreateParams, GoodbyeHandle, InjectedEndpoint, JoinParams, LiveCount, Node, Resolved,
+    SendError, SetupError, SetupParams, SignalHandling, SliceError, derive_topic_mesh_with,
+    setup_mesh,
 };
+use habilis_network_iroh_transport_util::ProtocolSet;
 use wasm_bindgen::prelude::*;
 
 /// Parts of a meta peer card known before the endpoint id exists.
@@ -54,6 +57,8 @@ pub(crate) struct CardParts {
     pub runtime: String,
     pub transport: String,
     pub role: Option<String>,
+    /// See `PeerCard::mount`. Set by the connect path, never by JS.
+    pub mount: Option<String>,
 }
 
 impl CardParts {
@@ -65,6 +70,7 @@ impl CardParts {
             self.transport,
             self.role,
         )
+        .with_mount(self.mount)
     }
 }
 
@@ -112,6 +118,7 @@ pub(crate) fn default_card_parts(
         runtime: "browser".to_owned(),
         transport: default_transport.to_owned(),
         role: default_role,
+        mount: None,
     }
 }
 
@@ -146,23 +153,33 @@ pub(crate) fn parse_card_parts(
         runtime,
         transport,
         role,
+        mount: None,
     })
 }
 
-/// The most direct sessions a tab will hold.
-///
-/// The engine's own constant, not a copy: this is both the number the tab
-/// enforces and the denominator its header renders, and when they were separate
-/// literals the header could show `18/16`.
-use fofoca::net::MAX_DIRECT_PEERS;
+use habilis_network::net::MAX_CONNECTIONS;
 
-/// Meta per-peer gate: only `<nick>` may write `/peers/<nick>/card`.
-/// Must match on every share-mesh replica (genesis identity).
-fn share_card_gate() -> SelfWriteGate {
-    SelfWriteGate {
-        map: "peers".to_owned(),
-        field: "card".to_owned(),
-    }
+/// Bind the endpoint a tab shares with its share's mesh, on `handle`.
+///
+/// The engine binds it: since habilis-network#24 an [`InjectedEndpoint`] has
+/// one constructor, which installs the transports and the admission hook the
+/// mesh enforces its direct-peer cap on. The caller reads the endpoint back
+/// with [`InjectedEndpoint::endpoint`] to speak the mount protocol on it. The
+/// handle is the caller's so it can keep the hub its signal handler answers on.
+///
+/// # Errors
+/// The handle was made for another key, or the endpoint does not bind.
+pub(crate) async fn bind_shared(
+    lookups: &agent_share_proto::lookup::LookupOpts,
+    key: habilis_network::iroh::SecretKey,
+    handle: habilis_network_iroh_webrtc_transport::WebRtcHandle,
+    alpns: Vec<Vec<u8>>,
+) -> Result<InjectedEndpoint, JsValue> {
+    let mut handles = TransportHandles::default();
+    handles.webrtc = Some(handle);
+    InjectedEndpoint::bind(&mesh_lookups(lookups), key, alpns, handles, MAX_CONNECTIONS)
+        .await
+        .map_err(|error| err("bind the share endpoint", &error))
 }
 
 /// A share's lookups, as the engine spells them.
@@ -171,21 +188,21 @@ fn share_card_gate() -> SelfWriteGate {
 /// crates that see both. `agent-share-proto` stays wasm-clean and
 /// `iroh-base`-only, so it must not depend on the engine just to spare these
 /// ten lines; the CLI carries the same ones.
-fn mesh_lookups(share: &agent_share_proto::lookup::LookupOpts) -> fofoca::protocol::LookupOpts {
+fn mesh_lookups(
+    share: &agent_share_proto::lookup::LookupOpts,
+) -> habilis_network::protocol::LookupOpts {
     use agent_share_proto::lookup::RelayChoice as ShareRelay;
-    use fofoca::protocol::RelayChoice as MeshRelay;
-    fofoca::protocol::LookupOpts {
-        mdns: share.mdns,
-        dht: share.dht,
-        relay_lookup: match &share.relay {
-            ShareRelay::Disabled => MeshRelay::Disabled,
-            ShareRelay::Pinned => MeshRelay::Pinned,
-            ShareRelay::Custom(urls) => MeshRelay::Custom(urls.clone()),
-        },
-    }
+    use habilis_network::protocol::RelayChoice as MeshRelay;
+    habilis_network::protocol::LookupOpts::new(match &share.relay {
+        ShareRelay::Disabled => MeshRelay::Disabled,
+        ShareRelay::Pinned => MeshRelay::Pinned,
+        ShareRelay::Custom(urls) => MeshRelay::Custom(urls.clone()),
+    })
+    .mdns(share.mdns)
+    .dht(share.dht)
 }
 
-/// Peer cards from meta `/peers/<nick>/card`, beside the roster saying which
+/// Peer cards from meta `/peers/<key>/card`, beside the roster saying which
 /// of their authors are still here.
 ///
 /// Shared with [`MeshPeer`] rather than owned by the driver: the driver runs
@@ -194,25 +211,26 @@ fn mesh_lookups(share: &agent_share_proto::lookup::LookupOpts) -> fofoca::protoc
 /// split for the same reason.
 type ClientBook = Arc<Mutex<Roster>>;
 
-/// The nicknames the engine currently counts as present, ours included.
+/// The author keys (lowercase hex) the engine currently counts as present,
+/// ours included.
 ///
 /// `roster_snapshot()` reports active peers *and* the quiet ones it evicted
 /// for silence; only the active half is present, which is exactly the set
 /// behind the peer count (`tick_sweep` drops a quiet peer from `peers` and
 /// rewrites that count in the same breath).
 ///
-/// Our own nickname is added because we are never on our own roster and are
+/// Our own key is added because we are never on our own roster and are
 /// unquestionably here. Leaving it out would hide our own card.
-fn present_nicknames(state: &EventLoopState, own: &Nickname) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = state
+fn present_keys(state: &EventLoopState, own: &AuthorKey) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = state
         .roster_snapshot()
         .peers
         .into_iter()
         .filter(|entry| !entry.quiet)
-        .map(|entry| entry.nickname.as_str().to_owned())
+        .map(|entry| entry.key.to_string())
         .collect();
-    names.insert(own.as_str().to_owned());
-    names
+    keys.insert(own.to_string());
+    keys
 }
 
 /// Share-mesh driver: presence plus mesh/app metadata on the meta card.
@@ -221,20 +239,33 @@ struct ShareMeshDriver {
     tree: SharedTree,
     serving: SharedServing,
     book: ClientBook,
+    /// When to write the card again after the engine refused a write.
+    retry: CardRetry<n0_future::time::Instant>,
+    /// Asks the node for a republish. Set once the node runs; a closure, so
+    /// that the driver needs no name for the channel type.
+    republish: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl ShareMeshDriver {
-    fn new(parts: CardParts, tree: SharedTree, serving: SharedServing, book: ClientBook) -> Self {
+    fn new(
+        parts: CardParts,
+        tree: SharedTree,
+        serving: SharedServing,
+        book: ClientBook,
+        republish: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
+    ) -> Self {
         Self {
             parts,
             tree,
             serving,
             book,
+            retry: CardRetry::default(),
+            republish,
         }
     }
 
-    /// Publish mesh/app identity onto `/peers/<nick>/card` (meta channel).
-    async fn publish_card(&self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
+    /// Publish mesh/app identity onto `/peers/<key>/card` (meta channel).
+    async fn publish_card(&mut self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
         let card = self
             .parts
             .clone()
@@ -252,24 +283,10 @@ impl ShareMeshDriver {
                     .ok()
                     .map(|advertised| advertised.holding),
             );
-        let merge = serde_json::json!({
-            "peers": {
-                ctx.author.as_str(): {
-                    "card": card.to_card_value()
-                }
-            }
-        });
+        let merge = serde_json::json!({ "card": card.to_card_value() });
         if let Err(error) = broadcast_state_merge(
             state,
-            StateMergeParams {
-                mesh: ctx.mesh,
-                author: ctx.author,
-                merge,
-                sender: ctx.sender,
-                sink: ctx.sink,
-                channel: Channel::Meta,
-                surface: false,
-            },
+            StateMergeParams::new(MergeCtx::from(ctx), Channel::Meta, merge).surface(false),
         )
         .await
         {
@@ -277,6 +294,15 @@ impl ShareMeshDriver {
             web_sys::console::warn_1(&JsValue::from_str(&format!(
                 "share meta peer card publish failed: {error}"
             )));
+            if matches!(error, SendError::State(SliceError::RateLimited)) {
+                self.retry.refused(n0_future::time::Instant::now());
+            } else if matches!(error, SendError::State(SliceError::TooManyAuthors { .. })) {
+                let _ = self.retry.unrecoverable(CardRefusal::TooManyAuthors);
+            } else if matches!(error, SendError::State(SliceError::GoneKey)) {
+                let _ = self.retry.unrecoverable(CardRefusal::GoneKey);
+            }
+        } else {
+            self.retry.accepted();
         }
         self.refresh_book(state, ctx);
     }
@@ -295,8 +321,8 @@ impl ShareMeshDriver {
     /// two drift into disagreeing about the same peer.
     fn refresh_book(&self, state: &EventLoopState, ctx: &HandlerCtx<'_>) {
         let next = Roster::new(
-            entries_from_meta(&state.doc(Channel::Meta).to_json()),
-            present_nicknames(state, ctx.author),
+            entries_from_meta(&state.view(Channel::Meta)),
+            present_keys(state, &ctx.our_pubkey),
         );
         if let Ok(mut book) = self.book.lock() {
             *book = next;
@@ -304,16 +330,10 @@ impl ShareMeshDriver {
     }
 }
 
-#[fofoca::async_trait]
+#[habilis_network::async_trait]
 impl NodeApp for ShareMeshDriver {
-    fn classify(&self, _message: &Message) -> AppClass {
-        AppClass {
-            loggable: false,
-            beat: true,
-            valid: true,
-            chained: false,
-            sealed: false,
-        }
+    fn classify(&self, _message: &Authored) -> AppClass {
+        AppClass::BEAT | AppClass::VALID
     }
 
     async fn on_app_frame(
@@ -327,7 +347,7 @@ impl NodeApp for ShareMeshDriver {
 
     fn on_meta_applied(
         &mut self,
-        _author: &Nickname,
+        _author: &AuthorKey,
         state: &mut EventLoopState,
         ctx: &HandlerCtx<'_>,
     ) {
@@ -340,6 +360,7 @@ impl NodeApp for ShareMeshDriver {
 
     async fn on_peer_left(
         &mut self,
+        _key: &AuthorKey,
         _nickname: &Nickname,
         state: &mut EventLoopState,
         ctx: &HandlerCtx<'_>,
@@ -348,7 +369,7 @@ impl NodeApp for ShareMeshDriver {
     }
 }
 
-#[fofoca::async_trait]
+#[habilis_network::async_trait]
 impl NodeDriver for ShareMeshDriver {
     type Session = ShareRequest;
     type Http = ();
@@ -370,6 +391,20 @@ impl NodeDriver for ShareMeshDriver {
 
     async fn on_startup(&mut self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
         self.publish_card(state, ctx).await;
+    }
+
+    fn earliest_deadline(&self) -> Option<n0_future::time::Instant> {
+        self.retry.deadline()
+    }
+
+    /// The engine refused the last write of the card for its rate limit: ask
+    /// the node to write it again. This hook has no engine state to write with.
+    fn expire_deadlines(&mut self, now: n0_future::time::Instant) {
+        if self.retry.due(now)
+            && let Some(republish) = self.republish.get()
+        {
+            republish();
+        }
     }
 
     /// The only signal a silence eviction gives an app.
@@ -394,9 +429,9 @@ pub struct MeshPeer {
     /// Roster size, mirrored out of the event loop on every membership change
     /// and on its periodic refresh. Lock-free, so the UI can poll it per frame
     /// without a request/response hop into the loop.
-    live: Arc<AtomicUsize>,
-    hub: Arc<fofoca_iroh_webrtc_transport::BrowserHubTransport>,
-    /// Peer cards from meta `/peers/<nick>/card`, keyed by endpoint id.
+    live: LiveCount,
+    hub: Arc<habilis_network_iroh_webrtc_transport::BrowserHubTransport>,
+    /// Peer cards from meta `/peers/<key>/card`, keyed by endpoint id.
     clients: ClientBook,
     /// The manifest fingerprint on our card. See [`SharedTree`].
     tree: SharedTree,
@@ -406,6 +441,9 @@ pub struct MeshPeer {
     /// note there on why a `self`-by-value method is a trap through
     /// wasm-bindgen.
     node: RefCell<Option<Node<ShareMeshDriver>>>,
+    /// Kept beside the node because `leave` takes the node out and then waits,
+    /// and a page that unloads in that wait must still say goodbye.
+    goodbye: GoodbyeHandle,
 }
 
 #[wasm_bindgen]
@@ -421,23 +459,21 @@ impl MeshPeer {
     ) -> Result<MeshPeer, JsValue> {
         console_error_panic_hook::set_once();
         let transports = parse_transport(transport.as_deref())?;
-        let resolved = CreateParams {
-            name: MeshName::random(),
-            nickname: None,
+        let resolved = CreateParams::new(
+            MeshName::random(),
+            None,
             // The relay ladder is the load-bearing leg: it is the only one a tab
             // has, and the rendezvous homes on it. mDNS and DHT are simply
             // absent off a host, so asking for them costs nothing and buys
             // nothing here — but a CLI peer on the same mesh does use them.
-            config: MeshConfig {
-                lookups: LookupOpts::public_preset(),
-                password: None,
-                issuer_pubkey: None,
-                transport: TransportPolicy::default(),
-            },
-            advertise: DirectorySelection::Unset,
-            password: None,
-            invite_only: false,
-        }
+            MeshConfig::new(
+                LookupOpts::public_preset(),
+                None,
+                None,
+                TransportPolicy::default(),
+            ),
+            DirectorySelection::Unset,
+        )
         .resolve()
         .map_err(|error| err("resolve create params", &error))?;
         let parts = match card.as_ref() {
@@ -462,13 +498,9 @@ impl MeshPeer {
             .trim()
             .parse::<JoinTarget>()
             .map_err(|error| err("parse mesh id", &error))?;
-        let resolved = JoinParams {
-            target,
-            nickname: None,
-            password: None,
-        }
-        .resolve()
-        .map_err(|error| err("resolve join params", &error))?;
+        let resolved = JoinParams::new(target, None, None)
+            .resolve()
+            .map_err(|error| err("resolve join params", &error))?;
         let parts = match card.as_ref() {
             Some(value) => parse_card_parts(value, "webrtc", None)?,
             None => default_card_parts("webrtc", None),
@@ -494,15 +526,14 @@ impl MeshPeer {
     /// mesh's Router rather than a loop of its own.
     pub(crate) async fn join_share_with(
         resolved: Resolved,
-        endpoint: fofoca::iroh::Endpoint,
-        webrtc: fofoca_iroh_webrtc_transport::WebRtcHandle,
-        protocols: Vec<(Vec<u8>, Box<dyn fofoca::iroh::protocol::DynProtocolHandler>)>,
+        shared: InjectedEndpoint,
+        protocols: ProtocolSet,
         card: CardParts,
     ) -> Result<MeshPeer, JsValue> {
         spawn_peer_inner(
             resolved,
             TransportOpts::default(),
-            Some(InjectedEndpoint { endpoint, webrtc }),
+            Some(shared),
             protocols,
             card,
         )
@@ -517,22 +548,11 @@ impl MeshPeer {
     /// of only advertising them.
     pub(crate) async fn join_share(
         resolved: Resolved,
-        shared: Option<(
-            fofoca::iroh::Endpoint,
-            fofoca_iroh_webrtc_transport::WebRtcHandle,
-        )>,
-        protocols: Vec<(Vec<u8>, Box<dyn fofoca::iroh::protocol::DynProtocolHandler>)>,
+        shared: Option<InjectedEndpoint>,
+        protocols: ProtocolSet,
         card: CardParts,
     ) -> Result<MeshPeer, JsValue> {
-        let injected = shared.map(|(endpoint, webrtc)| InjectedEndpoint { endpoint, webrtc });
-        spawn_peer_inner(
-            resolved,
-            TransportOpts::default(),
-            injected,
-            protocols,
-            card,
-        )
-        .await
+        spawn_peer_inner(resolved, TransportOpts::default(), shared, protocols, card).await
     }
 
     #[wasm_bindgen(getter)]
@@ -546,7 +566,7 @@ impl MeshPeer {
     }
 
     /// The WebRTC hub this peer negotiates mesh sessions on.
-    pub(crate) fn hub(&self) -> &Arc<fofoca_iroh_webrtc_transport::BrowserHubTransport> {
+    pub(crate) fn hub(&self) -> &Arc<habilis_network_iroh_webrtc_transport::BrowserHubTransport> {
         &self.hub
     }
 
@@ -656,13 +676,14 @@ impl MeshPeer {
     /// Peers we hold a live `WebRTC` data channel with. Excludes self.
     #[wasm_bindgen(getter)]
     pub fn peers_direct(&self) -> u32 {
-        u32::try_from(self.hub.session_count()).unwrap_or(u32::MAX)
+        let sessions = self.hub.live_peer_ids().map(|id| id.to_string());
+        u32::try_from(distinct_peers(sessions, &self.all_cards()).len()).unwrap_or(u32::MAX)
     }
 
     /// The direct-session ceiling this peer negotiates up to.
     #[wasm_bindgen(getter)]
     pub fn max_direct(&self) -> u32 {
-        u32::try_from(MAX_DIRECT_PEERS).unwrap_or(u32::MAX)
+        u32::try_from(MAX_CONNECTIONS).unwrap_or(u32::MAX)
     }
 
     /// Leave the mesh: broadcast `Left` so peers drop us now rather than on a
@@ -684,6 +705,19 @@ impl MeshPeer {
                 .map_err(|error| err("leave mesh", &error))?;
         }
         Ok(())
+    }
+
+    /// Leave at once, in the stack of a `pagehide` handler. The loop signs a
+    /// new `Left`, sends it first and ends with no wait: a timer does not fire
+    /// after `pagehide`, so nothing here waits on one. A later `leave` or
+    /// `goodbye` finds no node and does nothing.
+    pub(crate) fn goodbye(&self) {
+        let _ = self.goodbye.now();
+        if let Some(node) = self.node.borrow_mut().take() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = node.leave().await;
+            });
+        }
     }
 }
 
@@ -709,7 +743,7 @@ pub(crate) struct ShareMeshRef<'a> {
 /// password is caught.
 ///
 /// The browser twin of the CLI's `mount::mesh`. `mesh_id` is what the ticket
-/// carried: on a protected share it holds the password verifier `fofoca` baked
+/// carried: on a protected share it holds the password verifier `habilis-network` baked
 /// in, so `JoinParams::resolve` can stretch the password and compare it here,
 /// locally, with no producer and no network. That matters because a share is
 /// designed to outlive its producer — a check that needs one usually cannot run.
@@ -731,11 +765,11 @@ pub(crate) fn resolve_share(share: ShareMeshRef<'_>) -> Result<Resolved, JsValue
     let target = mesh_id
         .parse::<JoinTarget>()
         .map_err(|error| err("parse the share mesh id", &error))?;
-    JoinParams {
+    JoinParams::new(
         target,
-        nickname: None,
-        password: password.map(|password| Password::new(password.to_owned())),
-    }
+        None,
+        password.map(|password| Password::new(password.to_owned())),
+    )
     .resolve()
     .map_err(explain_password_error)
 }
@@ -745,7 +779,7 @@ pub(crate) fn resolve_share(share: ShareMeshRef<'_>) -> Result<Resolved, JsValue
 ///
 /// Hashes before deriving: the engine carries the topic string into its state
 /// file and user-facing lines, so it must not be the bearer secret. Derived
-/// from the *secret*, with the password layered on by `fofoca` — which switches
+/// from the *secret*, with the password layered on by `habilis-network` — which switches
 /// every derivation onto the stretched key, so the mesh stays unreachable
 /// without the password.
 pub(crate) fn mint_share_mesh_id(
@@ -758,20 +792,28 @@ pub(crate) fn mint_share_mesh_id(
     let mut mesh = derive_topic_mesh_with(&share_mesh_key(secret), mesh_lookups(lookups))
         .map_err(|error| err("derive the share mesh", &error))?;
     if let Some(password) = password {
-        mesh.set_password(&Password::new(password.to_owned()));
+        mesh.set_password(Password::new(password.to_owned()));
     }
     Ok(mesh.to_string())
 }
 
-/// Rewrite `fofoca`'s password errors so the page can act on them.
+/// Rewrite `habilis-network`'s password errors so the page can act on them.
 ///
-/// Matched on the message because `fofoca` does not export a type for these
-/// yet — `apply_password` fails with a bare `bail!("wrong password")`. The
+/// Matched on [`SetupError`], which names each way a password is refused. The
 /// `unauthorized:` prefix is what puts the password form back up.
-fn explain_password_error(error: anyhow::Error) -> JsValue {
-    let rendered = format!("{error:#}");
-    if rendered.to_ascii_lowercase().contains("password") {
-        return crate::unauthorized(&rendered);
+fn explain_password_error(error: SetupError) -> JsValue {
+    // `if` rather than `match`: `SetupError` is `#[non_exhaustive]`, so a match
+    // needs a catch-all arm, and the workspace denies those on enums.
+    if matches!(
+        error,
+        SetupError::PasswordRequired
+            | SetupError::Unlock(
+                UnlockError::PasswordRequired
+                    | UnlockError::NoPassword
+                    | UnlockError::WrongPassword
+            )
+    ) {
+        return crate::unauthorized(&error.to_string());
     }
     err("resolve the share mesh join", &error)
 }
@@ -793,79 +835,71 @@ fn parse_transport(mode: Option<&str>) -> Result<TransportOpts, JsValue> {
 async fn spawn_peer(
     resolved: Resolved,
     transports: TransportOpts,
-    shared: Option<(
-        fofoca::iroh::Endpoint,
-        fofoca_iroh_webrtc_transport::WebRtcHandle,
-    )>,
+    shared: Option<InjectedEndpoint>,
     card: CardParts,
 ) -> Result<MeshPeer, JsValue> {
-    let injected = shared.map(|(endpoint, webrtc)| InjectedEndpoint { endpoint, webrtc });
-    spawn_peer_inner(resolved, transports, injected, Vec::new(), card).await
+    spawn_peer_inner(resolved, transports, shared, ProtocolSet::default(), card).await
 }
 
 async fn spawn_peer_inner(
     resolved: Resolved,
     transports: TransportOpts,
     injected: Option<InjectedEndpoint>,
-    protocols: Vec<(Vec<u8>, Box<dyn fofoca::iroh::protocol::DynProtocolHandler>)>,
+    protocols: ProtocolSet,
     card: CardParts,
 ) -> Result<MeshPeer, JsValue> {
     let Resolved { kind, author, .. } = resolved;
-    let live = Arc::new(AtomicUsize::new(0));
+    let live = LiveCount::default();
     let clients: ClientBook = Arc::new(Mutex::new(Roster::default()));
-    let config = setup_mesh(
-        kind,
-        SetupParams {
-            author: author.clone(),
-            max_peers: MAX_DIRECT_PEERS,
-            // Share the mount's endpoint when there is one, so this tab has a
-            // single identity and a single hub. That is what lets the mount
-            // session show up in `peers_direct` immediately, instead of the
-            // count sitting at 0 while files are visibly loading.
-            endpoint: injected,
-            protocols,
-            transports,
-            // A tab writes no files and binds no socket. Both are already
-            // optional on the engine, so this is configuration rather than a
-            // special case.
-            runtime_base: None,
-            state_file: None,
-            sink: Arc::new(SilentSink),
-            multihop: false,
-            // Gate meta so only `<nick>` may write `/peers/<nick>/card`.
-            per_peer_gate: Some(share_card_gate()),
-            cohost: None,
-            live_count: Some(Arc::clone(&live)),
-        },
-    )
-    .await
-    .map_err(|error| err("set up mesh", &error))?;
+    // A tab writes no files and binds no socket. Both are already optional on
+    // the engine, so this is configuration rather than a special case.
+    let mut params = SetupParams::new(author.clone(), SilentSink::default())
+        .with_protocols(protocols)
+        .transports(transports)
+        .live_count(live.clone());
+    // Join on the caller's endpoint when there is one, so the caller's signal
+    // handler and the mesh answer on the same hub.
+    if let Some(injected) = injected {
+        params = params.endpoint(injected);
+    }
+    let config = setup_mesh(kind, params)
+        .await
+        .map_err(|error| err("set up mesh", &error))?;
 
     let mesh_id = config.mesh_id().as_str().to_owned();
     let hub = config.webrtc_handle().transport();
-    // Seed our own card so Info does not wait on meta sync to self. Under our
-    // own nickname, and present, because we are never on our own roster and
-    // would otherwise be filtered out of our own list.
+    // Seed our own card so Info does not wait on meta sync to self, and mark
+    // it present, because we are never on our own roster and would otherwise
+    // be filtered out of our own list. Under a local placeholder rather than
+    // our author key: the key is the engine's session key, which exists only
+    // once the loop runs, and the loop's first refresh replaces this book
+    // wholesale with entries keyed the real way.
     let own = MetaEntry {
-        nickname: author.as_str().to_owned(),
+        key: "self".to_owned(),
         card: card.clone().into_card(hub.local_id().to_string()),
     };
     if let Ok(mut book) = clients.lock() {
         let mut present = BTreeSet::new();
-        present.insert(own.nickname.clone());
+        present.insert(own.key.clone());
         *book = Roster::new(vec![own], present);
     }
-    // `handle_signals: false` — there are no process signals in a tab, and the
+    // `SignalHandling::Leave` — there are no process signals in a tab, and the
     // engine's signal registration is host-only anyway.
     let tree: SharedTree = Arc::new(Mutex::new(None));
     let serving: SharedServing = Arc::new(Mutex::new(Advertised::default()));
+    let republish = Arc::new(OnceLock::new());
     let driver = ShareMeshDriver::new(
         card,
         Arc::clone(&tree),
         Arc::clone(&serving),
         Arc::clone(&clients),
+        Arc::clone(&republish),
     );
-    let node = Node::spawn(config, driver, None, false);
+    let node = Node::spawn(config, driver, None, SignalHandling::Leave);
+    let sender = node.sender();
+    let _ = republish.set(Box::new(move || {
+        let _ = sender.try_send(ShareRequest::RepublishCard);
+    }));
     Ok(MeshPeer {
         mesh_id,
         nickname: author.to_string(),
@@ -874,6 +908,7 @@ async fn spawn_peer_inner(
         clients,
         tree,
         serving,
+        goodbye: node.goodbye_handle(),
         node: RefCell::new(Some(node)),
     })
 }

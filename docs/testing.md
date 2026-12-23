@@ -55,8 +55,8 @@ Three implementations, and they are not interchangeable:
 | **web** | 3/3 | 1/1 | — |
 | **node** | — | — | — |
 
-31 of 31 rows passed, none skipped, on macOS 27 with Chrome 152, `agent-browse`
-0.5.0 and a working relay — and passed identically on **three consecutive full
+31 of 31 rows passed, none skipped, on macOS 27 with Chrome 152
+and a working relay — and passed identically on **three consecutive full
 runs**, 93 of 93 row-executions, with the three matrices byte-identical. The
 count in each square is `passed/selected`; a square that reads `—` is a pairing
 no row covers, and the gaps are listed at the end of this file.
@@ -104,9 +104,9 @@ no row covers, and the gaps are listed at the end of this file.
 on its own, and it goes through the same `redeem_auth` gate every consumer path
 does. Testing the mount would test the OS's NFS client.
 
-**A second Chrome profile for the two-tab row.** `agent-browse` keys a profile by
-the window's folder, so `web-seeder-propagation-two-tabs` opens its second tab
-against a different directory. The separate profile is the point, not a side
+**A second Chrome profile for the two-tab row.** Each window has its own profile
+directory, so `web-seeder-propagation-two-tabs` opens its second tab in a
+window with a different key. The separate profile is the point, not a side
 effect: one shared IndexedDB would let the "fresh" consumer serve itself from its
 own chunk store and pass a propagation test while proving nothing.
 
@@ -137,10 +137,10 @@ suite.
 
 | needs | gates | install |
 |---|---|---|
-| `agent-browse` | everything | see the agent-browse repo |
+| Chrome for Testing | everything | downloaded to `target/chrome-for-testing` on first use, or set `CHROME_FOR_TESTING` to a binary |
 | the built wasm | everything | `cargo task web-wasm` |
 | network reach | everything | — |
-| Chrome 150+ | `webmcp-*` | `agent-browse chrome install --execute` |
+| Chrome 150+ | `webmcp-*` | set `CHROME_FOR_TESTING` to a newer Chrome for Testing |
 | `node-datachannel` | `password-node-cli` | `cd packages/agent-share-node && npm install` |
 
 Two things deliberately **fail** rather than skip, because a precheck cannot see
@@ -185,11 +185,11 @@ cache-clear and reload ahead of the first readiness wait. `await_window` now
 gates every window before anything drives it.
 
 **An interrupted run poisons the next one.** Killing a run mid-flight leaves
-Chrome and `agent-browse` processes alive — 35 and 27 were observed once — and
+Chrome processes alive — 35 were observed once — and
 every later run then fails its browser rows on the timeout above until they are
-killed by hand. `reap::reap_stale` tries, but it cleans up by asking
-`agent-browse quit`, which needs the CDP channel that is wedged. Let a run
-finish, or kill the leftovers yourself.
+killed by hand. `reap::reap_stale` kills the Chrome pids the last run recorded, once the
+command line still carries the profile of that run. Let a run finish, or kill
+the leftovers yourself.
 
 **A unit test, not an e2e row:** `mount::mesh`'s four tests that bind real
 endpoints now hold a mutex so only one mesh is alive at a time. The three-engine

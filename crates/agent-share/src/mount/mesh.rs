@@ -18,24 +18,28 @@
 //! Everything here degrades to "no peer counts" rather than to a broken share.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use agent_share_proto::PeerCard;
+use agent_share_proto::card_retry::{CardRefusal, CardRetry};
+use agent_share_proto::client::distinct_peers;
 use agent_share_proto::framing::SECRET_LEN;
 use agent_share_proto::mesh_key::share_mesh_key;
 use agent_share_proto::roster::{Roster, entries_from_meta};
 use anyhow::{Context, Result};
-use fofoca::embed::{
-    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SelfWriteGate,
-    SilentSink,
+use habilis_network::embed::{
+    AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, SilentSink,
 };
-use fofoca::net::TransportOpts;
-use fofoca::ops::{StateMergeParams, broadcast_state_merge};
-use fofoca::protocol::{Channel, Message, Nickname, Password};
-use fofoca::runtime::{
-    InjectedEndpoint, JoinParams, Node, Resolved, SetupParams, derive_topic_mesh_with,
+use habilis_network::net::{TransportHandles, TransportOpts};
+use habilis_network::ops::{MergeCtx, StateMergeParams, broadcast_state_merge};
+use habilis_network::protocol::{AuthorKey, Authored, Channel, Nickname, Password, UnlockError};
+use habilis_network::runtime::{
+    InjectedEndpoint, JoinParams, LiveCount, Node, Resolved, SendError, SetupError, SetupParams,
+    SignalHandling, SliceError, derive_topic_mesh_with,
 };
+use habilis_network_iroh_transport_util::ProtocolSet;
 
 /// A share's lookups, as the engine spells them.
 ///
@@ -46,18 +50,16 @@ use fofoca::runtime::{
 /// function. The browser peer carries the same ten lines for the same reason.
 pub(crate) fn mesh_lookups(
     share: &agent_share_proto::lookup::LookupOpts,
-) -> fofoca::protocol::LookupOpts {
+) -> habilis_network::protocol::LookupOpts {
     use agent_share_proto::lookup::RelayChoice as ShareRelay;
-    use fofoca::protocol::RelayChoice as MeshRelay;
-    fofoca::protocol::LookupOpts {
-        mdns: share.mdns,
-        dht: share.dht,
-        relay_lookup: match &share.relay {
-            ShareRelay::Disabled => MeshRelay::Disabled,
-            ShareRelay::Pinned => MeshRelay::Pinned,
-            ShareRelay::Custom(urls) => MeshRelay::Custom(urls.clone()),
-        },
-    }
+    use habilis_network::protocol::RelayChoice as MeshRelay;
+    habilis_network::protocol::LookupOpts::new(match &share.relay {
+        ShareRelay::Disabled => MeshRelay::Disabled,
+        ShareRelay::Pinned => MeshRelay::Pinned,
+        ShareRelay::Custom(urls) => MeshRelay::Custom(urls.clone()),
+    })
+    .mdns(share.mdns)
+    .dht(share.dht)
 }
 
 /// How many peers this node negotiates direct sessions with.
@@ -66,7 +68,56 @@ pub(crate) fn mesh_lookups(
 /// here, another in the browser peer, and the real one in the engine — so the
 /// number a UI rendered and the number the engine enforced could drift apart,
 /// and did.
-use fofoca::net::MAX_DIRECT_PEERS;
+use habilis_network::iroh::SecretKey;
+use habilis_network::net::MAX_CONNECTIONS;
+use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+
+/// Bind the endpoint a peer shares with its share's mesh.
+///
+/// The engine binds it, not [`crate::lookup`]: since habilis-network#24 an
+/// [`InjectedEndpoint`] has one constructor, which installs the transports and
+/// the admission hook the mesh enforces its direct-peer cap on. The caller
+/// reads the endpoint back with [`InjectedEndpoint::endpoint`] to speak the
+/// mount protocol on it before the mesh is set up.
+///
+/// `key` is minted by the caller and pinned, so the `WebRTC` transport
+/// advertises the identity the endpoint binds. `webrtc_only` clears the IP
+/// transports, as `--transport webrtc` asks; the mesh must then be joined with
+/// the same [`TransportOpts`], or it would advertise paths that do not exist.
+/// No `multihop` handle: this node relays no multi-hop traffic.
+///
+/// # Errors
+/// The endpoint does not bind.
+pub(crate) async fn bind_shared(
+    lookups: &agent_share_proto::lookup::LookupOpts,
+    key: SecretKey,
+    alpns: Vec<Vec<u8>>,
+    webrtc_only: bool,
+) -> Result<(InjectedEndpoint, WebRtcHandle)> {
+    let mut handles = TransportHandles::default();
+    let webrtc = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+    handles.webrtc = Some(webrtc.clone());
+    handles.options = share_transports(webrtc_only);
+    let shared =
+        InjectedEndpoint::bind(&mesh_lookups(lookups), key, alpns, handles, MAX_CONNECTIONS)
+            .await
+            .context("binding the share endpoint")?;
+    tracing::info!(
+        network = lookups.network_label(),
+        endpoint_id = %shared.endpoint().id(),
+        "endpoint bound"
+    );
+    Ok((shared, webrtc))
+}
+
+/// The paths a share peer takes: all of them, or the `WebRTC` lane alone.
+pub(crate) fn share_transports(webrtc_only: bool) -> TransportOpts {
+    if webrtc_only {
+        TransportOpts::webrtc_only()
+    } else {
+        TransportOpts::default()
+    }
+}
 
 /// Which side of the share a peer is on, as its meta card spells it.
 ///
@@ -91,14 +142,6 @@ impl Role {
     }
 }
 
-/// Meta per-peer gate: only `<nick>` may write `/peers/<nick>/card`.
-fn share_card_gate() -> SelfWriteGate {
-    SelfWriteGate {
-        map: "peers".to_owned(),
-        field: "card".to_owned(),
-    }
-}
-
 /// Every peer's published card, plus the roster saying which of them are here.
 ///
 /// Shared with [`ShareMesh`] rather than owned by the driver: the driver lives
@@ -115,6 +158,27 @@ pub(crate) type CardBook = Arc<Mutex<Roster>>;
 /// put: the browser joins inside its client constructor, before it has fetched
 /// any manifest, and a producer's tree changes under `live.rs`'s rescan.
 type SharedTree = Arc<Mutex<Option<String>>>;
+
+/// How often the card was written and how often the engine refused the write.
+///
+/// The engine allows 1 write a second per author, with a burst of 5. These two
+/// numbers say how near a peer runs to that limit, and a refused write is the
+/// one thing that leaves a card behind its peer's state.
+#[derive(Default)]
+pub(crate) struct CardWrites {
+    attempts: std::sync::atomic::AtomicU64,
+    refused: std::sync::atomic::AtomicU64,
+}
+
+impl CardWrites {
+    pub(crate) fn attempts(&self) -> u64 {
+        self.attempts.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
 
 /// What this peer advertises it can give.
 ///
@@ -146,33 +210,39 @@ pub(crate) enum ShareRequest {
     RepublishCard,
 }
 
-/// The nicknames the engine currently counts as present, ours included.
+/// The author keys (lowercase hex) the engine currently counts as present,
+/// ours included.
 ///
 /// `roster_snapshot()` reports active peers *and* the quiet ones it evicted
 /// for silence; only the active half is present, which is exactly the set
 /// behind the peer count (`tick_sweep` drops a quiet peer from `peers` and
 /// rewrites that count in the same breath).
 ///
-/// Our own nickname is added because we are never on our own roster and are
+/// Our own key is added because we are never on our own roster and are
 /// unquestionably here. Leaving it out would hide our own card.
-fn present_nicknames(state: &EventLoopState, own: &Nickname) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = state
+fn present_keys(state: &EventLoopState, own: &AuthorKey) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = state
         .roster_snapshot()
         .peers
         .into_iter()
         .filter(|entry| !entry.quiet)
-        .map(|entry| entry.nickname.as_str().to_owned())
+        .map(|entry| entry.key.to_string())
         .collect();
-    names.insert(own.as_str().to_owned());
-    names
+    keys.insert(own.to_string());
+    keys
 }
 
 /// Snapshot the present peers out of a shared book.
 fn cards_from_book(book: &CardBook) -> Vec<PeerCard> {
-    book.lock()
-        .ok()
-        .map(|book| book.present())
-        .unwrap_or_default()
+    book.lock().ok().map_or_default(|book| book.present())
+}
+
+/// Peers we hold a data channel with. A browser tab can hold two sessions.
+fn direct_peers(webrtc: &WebRtcHandle, book: &CardBook) -> usize {
+    let cards = book.lock().ok().map_or_default(|book| book.all());
+    let transport = webrtc.transport();
+    let sessions = transport.live_peer_ids().map(|id| id.to_string());
+    distinct_peers(sessions, &cards).len()
 }
 
 /// Describe the *other* peers by role, for the `Peers` status line.
@@ -213,29 +283,14 @@ struct ShareDriver {
     /// Which slots we advertise. See [`SharedServing`].
     serving: SharedServing,
     book: CardBook,
+    writes: Arc<CardWrites>,
+    /// When to write the card again after the engine refused a write.
+    retry: CardRetry<tokio::time::Instant>,
+    /// Our own request channel, to ask for the retry. Set once the node runs.
+    requests: Arc<OnceLock<tokio::sync::mpsc::Sender<ShareRequest>>>,
 }
 
 impl ShareDriver {
-    fn new(
-        version: String,
-        runtime: String,
-        transport: String,
-        role: Option<String>,
-        tree: SharedTree,
-        serving: SharedServing,
-        book: CardBook,
-    ) -> Self {
-        Self {
-            version,
-            runtime,
-            transport,
-            role,
-            tree,
-            serving,
-            book,
-        }
-    }
-
     /// Rebuild the shared roster from the live meta document and the engine's
     /// own list of who is present.
     ///
@@ -250,15 +305,15 @@ impl ShareDriver {
     /// two drift into disagreeing about the same peer.
     fn refresh_book(&self, state: &EventLoopState, ctx: &HandlerCtx<'_>) {
         let next = Roster::new(
-            entries_from_meta(&state.doc(Channel::Meta).to_json()),
-            present_nicknames(state, ctx.author),
+            entries_from_meta(&state.view(Channel::Meta)),
+            present_keys(state, &ctx.our_pubkey),
         );
         if let Ok(mut book) = self.book.lock() {
             *book = next;
         }
     }
 
-    async fn publish_card(&self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
+    async fn publish_card(&mut self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
         let card = PeerCard::new(
             ctx.endpoint.id().to_string(),
             &self.version,
@@ -279,45 +334,40 @@ impl ShareDriver {
                 .ok()
                 .map(|advertised| advertised.holding),
         );
-        let merge = serde_json::json!({
-            "peers": {
-                ctx.author.as_str(): {
-                    "card": card.to_card_value()
-                }
-            }
-        });
+        let merge = serde_json::json!({ "card": card.to_card_value() });
         if let Err(error) = broadcast_state_merge(
             state,
-            StateMergeParams {
-                mesh: ctx.mesh,
-                author: ctx.author,
-                merge,
-                sender: ctx.sender,
-                sink: ctx.sink,
-                channel: Channel::Meta,
-                surface: false,
-            },
+            StateMergeParams::new(MergeCtx::from(ctx), Channel::Meta, merge).surface(false),
         )
         .await
         {
             tracing::debug!(%error, "share meta client card publish failed");
+            if matches!(error, SendError::State(SliceError::RateLimited)) {
+                self.writes.refused.fetch_add(1, Ordering::Relaxed);
+                self.retry.refused(tokio::time::Instant::now());
+            } else if matches!(error, SendError::State(SliceError::TooManyAuthors { .. }))
+                && self.retry.unrecoverable(CardRefusal::TooManyAuthors)
+            {
+                tracing::warn!(%error, "share mesh is full: the card is not published");
+            } else if matches!(error, SendError::State(SliceError::GoneKey))
+                && self.retry.unrecoverable(CardRefusal::GoneKey)
+            {
+                tracing::warn!(%error, "share mesh key is gone: the card is not published");
+            }
+        } else {
+            self.retry.accepted();
         }
         // Our own card is part of the roster, and publishing it is the one
         // change that never arrives as an inbound meta event.
         self.refresh_book(state, ctx);
+        self.writes.attempts.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-#[fofoca::async_trait]
+#[habilis_network::async_trait]
 impl NodeApp for ShareDriver {
-    fn classify(&self, _message: &Message) -> AppClass {
-        AppClass {
-            loggable: false,
-            beat: true,
-            valid: true,
-            chained: false,
-            sealed: false,
-        }
+    fn classify(&self, _message: &Authored) -> AppClass {
+        AppClass::BEAT | AppClass::VALID
     }
 
     async fn on_app_frame(
@@ -332,7 +382,7 @@ impl NodeApp for ShareDriver {
     /// Someone's meta card changed — including ours, echoed back.
     fn on_meta_applied(
         &mut self,
-        _author: &Nickname,
+        _author: &AuthorKey,
         state: &mut EventLoopState,
         ctx: &HandlerCtx<'_>,
     ) {
@@ -348,6 +398,7 @@ impl NodeApp for ShareDriver {
     /// that left would stay on the roster until the process ended.
     async fn on_peer_left(
         &mut self,
+        _key: &AuthorKey,
         _nickname: &Nickname,
         state: &mut EventLoopState,
         ctx: &HandlerCtx<'_>,
@@ -356,7 +407,7 @@ impl NodeApp for ShareDriver {
     }
 }
 
-#[fofoca::async_trait]
+#[habilis_network::async_trait]
 impl NodeDriver for ShareDriver {
     type Session = ShareRequest;
     type Http = ();
@@ -364,6 +415,21 @@ impl NodeDriver for ShareDriver {
 
     async fn on_startup(&mut self, state: &mut EventLoopState, ctx: &HandlerCtx<'_>) {
         self.publish_card(state, ctx).await;
+    }
+
+    fn earliest_deadline(&self) -> Option<tokio::time::Instant> {
+        self.retry.deadline()
+    }
+
+    /// The write of the card was refused for the rate limit: ask the node to
+    /// write it again. The request goes through the channel, because this hook
+    /// has no engine state to write with.
+    fn expire_deadlines(&mut self, now: tokio::time::Instant) {
+        if self.retry.due(now)
+            && let Some(requests) = self.requests.get()
+        {
+            let _ = requests.try_send(ShareRequest::RepublishCard);
+        }
     }
 
     /// The only signal a silence eviction gives an app.
@@ -400,13 +466,14 @@ pub(crate) struct ShareMesh {
     mesh_id: String,
     /// Held, not used: dropping every clone aborts the accept task, and this
     /// Router is now the only thing accepting the share's own ALPNs.
-    _router: fofoca::iroh::protocol::Router,
-    live: Arc<AtomicUsize>,
-    webrtc: fofoca_iroh_webrtc_transport::WebRtcHandle,
+    _router: habilis_network::iroh::protocol::Router,
+    live: LiveCount,
+    webrtc: WebRtcHandle,
     node: Option<Node<ShareDriver>>,
     book: CardBook,
     tree: SharedTree,
     serving: SharedServing,
+    pub(crate) card_writes: Arc<CardWrites>,
     /// Our own endpoint id, so the roster breakdown can report *other* peers
     /// and agree with the count beside it, which already excludes self.
     local_endpoint: String,
@@ -515,15 +582,16 @@ impl ShareMesh {
     /// or "it did not". Run long-lived serves with `RUST_LOG=info` and stderr
     /// captured, or the line has nowhere to land.
     pub(crate) fn spawn_report(&self, json: bool) {
-        let live = Arc::clone(&self.live);
+        let live = self.live.clone();
         let webrtc = self.webrtc.clone();
         let book = Arc::clone(&self.book);
         let local = self.local_endpoint.clone();
+        let card_writes = Arc::clone(&self.card_writes);
         tokio::spawn(async move {
             let mut last = None;
             let mut ticks: u32 = 0;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(600) {
                     // `ghosts` is the whole reason this line exists: the meta
@@ -533,13 +601,14 @@ impl ShareMesh {
                     let (present, held) = book
                         .lock()
                         .ok()
-                        .map(|book| (book.present().len(), book.all().len()))
-                        .unwrap_or_default();
+                        .map_or_default(|book| (book.present().len(), book.all().len()));
                     tracing::info!(
                         gossip = live.load(Ordering::Relaxed).saturating_sub(1),
-                        direct = webrtc.transport().session_count(),
+                        direct = direct_peers(&webrtc, &book),
                         roster = present,
                         ghosts = held.saturating_sub(present),
+                        card_writes = card_writes.attempts(),
+                        card_writes_refused = card_writes.refused(),
                         "serve self-stats"
                     );
                 }
@@ -549,7 +618,7 @@ impl ShareMesh {
                 // `live` counts self; the header elsewhere says "on gossip", so
                 // report other peers to match what a user would count.
                 let gossip = live.load(Ordering::Relaxed).saturating_sub(1);
-                let direct = webrtc.transport().session_count();
+                let direct = direct_peers(&webrtc, &book);
                 let now = (gossip, direct);
                 if last == Some(now) {
                     continue;
@@ -609,7 +678,7 @@ pub(crate) struct JoinOpts {
     /// ALPNs to serve on the mesh's Router. The producer's two ride here
     /// because iroh permits one accept loop per endpoint; a consumer serves
     /// none and passes an empty vec.
-    pub(crate) protocols: Vec<(Vec<u8>, Box<dyn fofoca::iroh::protocol::DynProtocolHandler>)>,
+    pub(crate) protocols: ProtocolSet,
     pub(crate) role: Role,
     /// Fingerprint of the manifest this peer is on, when it knows one.
     ///
@@ -669,9 +738,9 @@ impl std::fmt::Debug for ShareMeshTarget {
 /// The topic string a share's mesh is derived from.
 ///
 /// Off the **secret**, not the token. The password is applied on top by
-/// `fofoca`, which switches every derivation onto the stretched key
+/// `habilis-network`, which switches every derivation onto the stretched key
 /// (`Mesh::effective_seed`) — so the mesh is still unreachable without the
-/// password, but `fofoca` owns that gating rather than this crate re-deriving
+/// password, but `habilis-network` owns that gating rather than this crate re-deriving
 /// around it. Hashed first because the engine carries the topic string into its
 /// state file and user-facing lines.
 fn topic_string(secret: &[u8; SECRET_LEN]) -> String {
@@ -695,7 +764,7 @@ pub(crate) fn mint(
         // Bakes the verifier into the id and switches the derivations onto the
         // stretched key. The id is then what a joiner checks its password
         // against, with no network and no producer.
-        mesh.set_password(&Password::new(password.to_owned()));
+        mesh.set_password(Password::new(password.to_owned()));
     }
     resolve_id(mesh.to_string(), password)
 }
@@ -722,39 +791,37 @@ pub(crate) fn resolve(
     }
 }
 
-/// Hand `mesh_id` to `fofoca` and let it rule on the password.
+/// Hand `mesh_id` to `habilis-network` and let it rule on the password.
 ///
 /// This is the check. `JoinParams::resolve` decodes the id, stretches the
 /// password with Argon2id, and compares the result against the verifier the id
 /// carries — locally, before any socket exists.
 fn resolve_id(mesh_id: String, password: Option<&str>) -> Result<ShareMeshTarget> {
-    let resolved = JoinParams {
-        target: mesh_id.parse().context("parsing the share mesh id")?,
-        nickname: Some(Nickname::random()),
-        password: password.map(|password| Password::new(password.to_owned())),
-    }
+    let resolved = JoinParams::new(
+        mesh_id.parse().context("parsing the share mesh id")?,
+        Some(Nickname::random()),
+        password.map(|password| Password::new(password.to_owned())),
+    )
     .resolve()
     .map_err(explain_password_error)?;
     Ok(ShareMeshTarget { resolved, mesh_id })
 }
 
-/// Rewrite `fofoca`'s password errors into this tool's vocabulary.
+/// Rewrite `habilis-network`'s password errors into this tool's vocabulary.
 ///
-/// Matched on the message because `fofoca` does not export a type for these
-/// yet: `apply_password` fails with a bare `bail!("wrong password")` and its
-/// `PasswordRequired` is `pub(crate)`, despite its own doc calling it "typed for
-/// the frontends". Worth fixing there — until then a reword upstream silently
-/// turns this back into a generic failure, which is why the fallback keeps the
-/// original error rather than guessing.
-fn explain_password_error(error: anyhow::Error) -> anyhow::Error {
-    let rendered = format!("{error:#}").to_ascii_lowercase();
-    if rendered.contains("wrong password") {
-        return error.context(super::consume::WRONG_PASSWORD);
+/// Matched on the type: [`SetupError`] names each way a password can be
+/// refused. Only a wrong password gets our wording, because it is the one a
+/// user fixes by retyping; the others already say what is missing.
+fn explain_password_error(error: SetupError) -> anyhow::Error {
+    // `if` rather than `match`: `SetupError` is `#[non_exhaustive]`, so a match
+    // needs a catch-all arm, and the workspace denies those on enums.
+    if matches!(error, SetupError::Unlock(UnlockError::WrongPassword)) {
+        return anyhow::Error::from(error).context(super::consume::WRONG_PASSWORD);
     }
-    if rendered.contains("password") {
-        return error;
+    if matches!(error, SetupError::PasswordRequired | SetupError::Unlock(_)) {
+        return anyhow::Error::from(error);
     }
-    error.context("resolving the share mesh join")
+    anyhow::Error::from(error).context("resolving the share mesh join")
 }
 
 /// Join the mesh this share's ticket names, and return a handle to it.
@@ -775,33 +842,23 @@ pub(crate) async fn join(opts: JoinOpts) -> Result<ShareMesh> {
     let Resolved { kind, author, .. } = target.resolved;
 
     // Read before `shared` is moved into the setup params below.
-    let local_endpoint = shared.endpoint.id().to_string();
-    let live = Arc::new(AtomicUsize::new(0));
-    let config = fofoca::runtime::setup_mesh(
-        kind,
-        SetupParams {
-            author,
-            max_peers: MAX_DIRECT_PEERS,
-            // No state file and no control socket: this membership belongs to
-            // one `serve` process, not to a daemon something else drives.
-            runtime_base: None,
-            state_file: None,
-            sink: Arc::new(SilentSink),
-            // One endpoint for the share and the mesh, so this process has a
-            // single identity. Two identities meant a viewer counted this
-            // machine twice — once for the mount session, once for the mesh.
-            endpoint: Some(shared),
-            // The Router owns accept() now; the share's ALPNs ride along.
-            protocols,
-            transports,
-            multihop: false,
-            per_peer_gate: Some(share_card_gate()),
-            cohost: None,
-            live_count: Some(Arc::clone(&live)),
-        },
-    )
-    .await
-    .context("setting up the share mesh")?;
+    let local_endpoint = shared.endpoint().id().to_string();
+    let live = LiveCount::default();
+    // No state file, no control socket and no key file: this membership
+    // belongs to one `serve` process, not to a daemon something else drives,
+    // and its member key is as ephemeral as the process.
+    let params = SetupParams::new(author, SilentSink::default())
+        // One endpoint for the share and the mesh, so this process has a
+        // single identity. Two identities meant a viewer counted this
+        // machine twice — once for the mount session, once for the mesh.
+        .endpoint(shared)
+        // The Router owns accept() now; the share's ALPNs ride along.
+        .with_protocols(protocols)
+        .transports(transports)
+        .live_count(live.clone());
+    let config = habilis_network::runtime::setup_mesh(kind, params)
+        .await
+        .context("setting up the share mesh")?;
 
     let mesh_id = config.mesh_id().as_str().to_owned();
     let webrtc = config.webrtc_handle();
@@ -816,20 +873,26 @@ pub(crate) async fn join(opts: JoinOpts) -> Result<ShareMesh> {
         holding: serving.is_some(),
         serving,
     }));
-    let driver = ShareDriver::new(
-        env!("CARGO_PKG_VERSION").to_owned(),
-        "rust".to_owned(),
-        "unicast".to_owned(),
-        Some(role.as_card_str().to_owned()),
-        Arc::clone(&tree),
-        Arc::clone(&serving),
-        Arc::clone(&book),
-    );
-    // `handle_signals: false` is load-bearing, not a default. Registering
+    let card_writes = Arc::new(CardWrites::default());
+    let requests = Arc::new(OnceLock::new());
+    let driver = ShareDriver {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        runtime: "rust".to_owned(),
+        transport: "unicast".to_owned(),
+        role: Some(role.as_card_str().to_owned()),
+        tree: Arc::clone(&tree),
+        serving: Arc::clone(&serving),
+        book: Arc::clone(&book),
+        writes: Arc::clone(&card_writes),
+        retry: CardRetry::default(),
+        requests: Arc::clone(&requests),
+    };
+    // `SignalHandling::Leave` is load-bearing, not a default. Registering
     // tokio's signal handlers suppresses the OS default-terminate for the
     // *whole process, permanently* — `serve` owns its own ctrl-c, and a mesh
     // membership must not take that away from it.
-    let node = Node::spawn(config, driver, None, false);
+    let node = Node::spawn(config, driver, None, SignalHandling::Leave);
+    let _ = requests.set(node.sender());
     Ok(ShareMesh {
         mesh_id,
         _router: router,
@@ -839,6 +902,7 @@ pub(crate) async fn join(opts: JoinOpts) -> Result<ShareMesh> {
         book,
         tree,
         serving,
+        card_writes,
         local_endpoint,
     })
 }
@@ -849,8 +913,12 @@ mod tests {
 
     use agent_share_proto::PeerCard;
     use agent_share_proto::roster::{Roster, entries_from_meta};
+    use habilis_network::iroh::{EndpointId, SecretKey};
+    use habilis_network_iroh_webrtc_transport::{
+        IceConfig, WebRtcHandle, WebRtcTransport, answer_with, offer_with,
+    };
 
-    use super::{Role, cards_from_book, roles_suffix};
+    use super::{CardBook, Role, cards_from_book, direct_peers, roles_suffix};
 
     /// How long a roster may take to converge before a test calls it stuck.
     ///
@@ -884,7 +952,7 @@ mod tests {
                 serde_json::json!({ "card": card.clone() }),
             );
         }
-        serde_json::json!({ "peers": serde_json::Value::Object(map) })
+        serde_json::Value::Object(map)
     }
 
     fn card(endpoint: &str, role: Role) -> serde_json::Value {
@@ -908,14 +976,55 @@ mod tests {
         )
     }
 
+    /// A real data channel between `acceptor` and a new peer, held by both ends.
+    async fn channel_to(acceptor: (&WebRtcHandle, EndpointId)) -> (EndpointId, WebRtcHandle) {
+        let key = SecretKey::generate().public();
+        let dialer = WebRtcHandle::new(WebRtcTransport::new(key));
+        let ice = IceConfig::host_only();
+        let deadline = std::time::Duration::from_secs(20);
+        let (offering, offer) = offer_with(key, &ice).await.expect("offer");
+        let (answering, answer) = answer_with(acceptor.1, &offer, &ice).await.expect("answer");
+        let (answered, offered) = tokio::join!(
+            answering.complete(deadline),
+            offering.complete(&answer, deadline)
+        );
+        acceptor
+            .0
+            .attach(key, answered.expect("answered"))
+            .expect("attach the dialer");
+        dialer
+            .attach(acceptor.1, offered.expect("offered"))
+            .expect("attach the acceptor");
+        (key, dialer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tab_with_two_data_channels_is_one_direct_peer() {
+        let own = SecretKey::generate().public();
+        let webrtc = WebRtcHandle::new(WebRtcTransport::new(own));
+        let (mesh, _mesh_side) = Box::pin(channel_to((&webrtc, own))).await;
+        let (mount, _mount_side) = Box::pin(channel_to((&webrtc, own))).await;
+        let tab = PeerCard::new(
+            mesh.to_string(),
+            "0.1.0",
+            "rust",
+            "unicast",
+            Some(Role::Consumer.as_card_str().to_owned()),
+        )
+        .with_mount(Some(mount.to_string()));
+        let doc = meta_with(&[("tab", tab.to_card_value())]);
+        let book: CardBook = std::sync::Arc::new(std::sync::Mutex::new(roster(&doc, &["tab"])));
+
+        assert_eq!(webrtc.session_count(), 2);
+        assert_eq!(direct_peers(&webrtc, &book), 1);
+    }
+
     #[test]
     fn an_empty_document_yields_an_empty_roster() {
-        assert!(
-            roster(&serde_json::json!({}), &["alice"])
-                .present()
-                .is_empty()
-        );
-        assert!(roster(&meta_with(&[]), &["alice"]).present().is_empty());
+        let from_json = roster(&serde_json::json!({}), &["alice"]).present();
+        assert!(from_json.is_empty(), "{from_json:?}");
+        let from_meta = roster(&meta_with(&[]), &["alice"]).present();
+        assert!(from_meta.is_empty(), "{from_meta:?}");
     }
 
     #[test]
@@ -943,10 +1052,8 @@ mod tests {
     #[test]
     fn a_peer_with_no_card_yet_is_skipped() {
         let doc = serde_json::json!({
-            "peers": {
-                "alice": { "card": card("endpoint-a", Role::Producer) },
-                "bob": {},
-            }
+            "alice": { "card": card("endpoint-a", Role::Producer) },
+            "bob": {},
         });
         let cards = roster(&doc, &["alice", "bob"]).present();
         assert_eq!(cards.len(), 1);
@@ -1067,32 +1174,22 @@ mod tests {
         role: Role,
         tree: Option<String>,
     ) -> super::ShareMesh {
-        use fofoca::runtime::InjectedEndpoint;
-        use fofoca_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
         use rand::RngCore;
 
         let mut key_bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut key_bytes);
-        let key = fofoca::iroh::SecretKey::from_bytes(&key_bytes);
-        let webrtc = WebRtcHandle::new(WebRtcTransport::new(key.public()));
-        let endpoint = crate::lookup::build_endpoint(
-            lookups,
-            Some(key),
-            None,
-            Vec::new(),
-            Some(webrtc.clone()),
-            false,
-        )
-        .await
-        .expect("bind endpoint");
+        let key = SecretKey::from_bytes(&key_bytes);
+        let (shared, _webrtc) = super::bind_shared(lookups, key, Vec::new(), false)
+            .await
+            .expect("bind endpoint");
         super::join(super::JoinOpts {
             target: super::mint(token, lookups, None).expect("mint the share mesh"),
-            shared: InjectedEndpoint { endpoint, webrtc },
-            protocols: Vec::new(),
+            shared,
+            protocols: habilis_network_iroh_transport_util::ProtocolSet::default(),
             role,
             tree,
             serving: None,
-            transports: fofoca::net::TransportOpts::default(),
+            transports: habilis_network::net::TransportOpts::default(),
         })
         .await
         .expect("join the share mesh")
@@ -1308,6 +1405,84 @@ mod tests {
 
         watcher.leave().await;
         late.leave().await;
+    }
+
+    /// The engine refuses an author that writes more than once a second, past a
+    /// burst of 5. The card of a peer that changes faster must still end at its
+    /// last state, with no further change to carry it.
+    ///
+    /// No sleep sets the pace: after each change the test waits until the
+    /// engine has taken it, so the engine sees 12 changes in order. If the
+    /// engine refused none of them, the test did not reach the limit and fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_tree_arrives_after_more_changes_than_the_write_limit_takes() {
+        use std::time::{Duration, Instant};
+
+        use rand::RngCore;
+
+        use crate::protocol::swarm::LookupOpts;
+
+        /// Far more than one refused write needs to be sent again.
+        const RETRIED: Duration = Duration::from_secs(5);
+
+        let _slot = MESH_SLOT.lock().await;
+        let mut secret = [0u8; super::SECRET_LEN];
+        rand::rng().fill_bytes(&mut secret);
+        let lookups = LookupOpts::loopback();
+
+        let watcher = join_as_on_tree(&secret, &lookups, Role::Producer, None).await;
+        let busy = join_as_on_tree(&secret, &lookups, Role::Consumer, None).await;
+        let deadline = Instant::now() + CONVERGE;
+        while cards_from_book(&watcher.book)
+            .iter()
+            .all(|card| card.role.as_deref() != Some("consumer"))
+        {
+            assert!(Instant::now() < deadline, "the busy peer never appeared");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let trees: Vec<String> = (0..12).map(|change| format!("{change:016x}")).collect();
+        let first = busy.card_writes.attempts();
+        let refused_before = busy.card_writes.refused();
+        let started = Instant::now();
+        for (taken, tree) in trees.iter().enumerate() {
+            busy.set_tree(tree.clone()).await;
+            let taken_by = Instant::now() + CONVERGE;
+            while busy.card_writes.attempts() < first + taken as u64 + 1 {
+                assert!(
+                    Instant::now() < taken_by,
+                    "the engine never took change {taken}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let loop_time = started.elapsed();
+        let refused = busy.card_writes.refused() - refused_before;
+        eprintln!("12 changes taken in {loop_time:?}, {refused} refused");
+        assert!(
+            refused >= 1,
+            "the engine refused no write in {loop_time:?}, so the test did not reach the limit"
+        );
+
+        let last = trees.last().expect("12 trees");
+        let retry_deadline = Instant::now() + RETRIED;
+        while cards_from_book(&watcher.book)
+            .iter()
+            .all(|card| card.tree.as_ref() != Some(last))
+        {
+            assert!(
+                Instant::now() < retry_deadline,
+                "the last tree never arrived; watcher saw {:?}",
+                cards_from_book(&watcher.book)
+                    .iter()
+                    .map(|card| card.tree.clone())
+                    .collect::<Vec<_>>(),
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        watcher.leave().await;
+        busy.leave().await;
     }
 
     /// Republishing the value already published must not broadcast.

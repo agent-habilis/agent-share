@@ -19,7 +19,16 @@ use crate::manifest::ReadStatus;
 /// tool took the `agent-share` name. QUIC refuses a handshake on ALPN
 /// mismatch, so `ahsw mount` and `agent-share` no longer connect to each
 /// other — deliberate, not drift.
-pub const MOUNT_ALPN: &[u8] = b"agent-share/mount/1";
+///
+/// `/2` since the move from fofoca to habilis-network. The engine rename
+/// changed the hash domain of a chunk root (`fofoca-chunks/root/v1` became
+/// `habilis-network-chunks/root/v1`), and roots ride this protocol
+/// (`OP_CHUNK_MAP`, `OP_HAVE`). A `/1` peer and a `/2` peer compute different
+/// roots for the same bytes, so between them every read failed late, as "a
+/// peer sent a chunk map whose root does not match its own addresses". The
+/// version bump makes the two refuse each other at the handshake instead,
+/// where the consumer can say what is wrong.
+pub const MOUNT_ALPN: &[u8] = b"agent-share/mount/2";
 
 /// ALPN for the `WebRTC` signaling exchange: one bi-stream, one JSEP envelope
 /// each way, `finish` as the frame boundary.
@@ -737,7 +746,7 @@ mod tests {
         // accident silently breaks a producer on `main` against a consumer on
         // a branch. The op codes and secret length are still bit-identical to
         // agent-habilis/swarm's `ahsw mount`; only the ALPN was forked.
-        assert_eq!(MOUNT_ALPN, b"agent-share/mount/1");
+        assert_eq!(MOUNT_ALPN, b"agent-share/mount/2");
         assert_eq!(WEBRTC_SIGNAL_ALPN, b"agent-share/webrtc-signal/1");
         assert_eq!(OP_MANIFEST, 1);
         assert_eq!(OP_READ, 2);
@@ -749,7 +758,7 @@ mod tests {
         assert_eq!(OP_BENCH, 4);
         // Added for RFC 03. The op number is the *only* thing about hashing
         // that belongs in this crate — the outboard format, the store and the
-        // verification all live in `fofoca-blobs`, which knows nothing about
+        // verification all live in `habilis-network-chunks`, which knows nothing about
         // shares. Reserving a number is not learning about blobs.
         assert_eq!(OP_HASH, 5);
         assert_eq!(MAX_OUTBOARD_BYTES, 64 * 1024 * 1024);
@@ -908,7 +917,7 @@ mod chunk_tests {
         let (root, size, decoded) = decode_chunk_map(&body).expect("decode");
         assert_eq!(root, address(4));
         assert_eq!(size, 0);
-        assert!(decoded.is_empty());
+        assert!(decoded.is_empty(), "{decoded:?}");
     }
 
     /// A count larger than the body is a peer trying to make us allocate for
@@ -977,6 +986,6 @@ mod chunk_tests {
         let body = encode_have(0, &[]);
         let (chunks, bitmap) = decode_have(&body).expect("decode");
         assert_eq!(chunks, 0);
-        assert!(bitmap.is_empty());
+        assert!(bitmap.is_empty(), "{bitmap:?}");
     }
 }

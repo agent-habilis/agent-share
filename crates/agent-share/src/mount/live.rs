@@ -254,7 +254,7 @@ impl LiveTree {
                 }
                 let path = root.join(file.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 // Size is the cheap half of the version gate, and the half that
-                // catches a half-written mirror. `fofoca-blobs` holds the other
+                // catches a half-written mirror. `habilis-network-chunks` holds the other
                 // half for content this peer can prove.
                 match std::fs::metadata(&path) {
                     Ok(meta) if meta.len() == file.size => Some(path),
@@ -890,7 +890,7 @@ mod tests {
         // Already current: an empty chain, which is the common answer.
         let (version, _, chain) = tree.deltas_since(held.version).expect("current");
         assert_eq!(version, held.version);
-        assert!(chain.is_empty());
+        assert!(chain.is_empty(), "{chain:?}");
 
         rescan(&tree, &[("a", 4096)]);
         rescan(&tree, &[("a", 4096), ("b", 7)]);
