@@ -1,8 +1,29 @@
 import { Box, Stack, Text } from 'moonspace-dom'
 
 import { Centered } from '../centered/index.tsx'
+import { isVersionMismatch } from './version.ts'
 
 export function FailedBody({ reason }: { reason: string }) {
+  if (isVersionMismatch(reason)) {
+    // Updating one side fixes this and no network change does, so the sentence
+    // is the message, with no hint about NATs.
+    return (
+      <Centered>
+        <div style={{ padding: '0 2ch', maxWidth: '60ch' }}>
+          <Box border="line" padX={2} padY={1}>
+            <Stack direction="column" gap={1}>
+              <Text weight="bold" color="danger">
+                Different version
+              </Text>
+              <Text color="fgMuted" class="selectable">
+                {reason}
+              </Text>
+            </Stack>
+          </Box>
+        </div>
+      </Centered>
+    )
+  }
   const iceHint = /ice_connection_state|ondatachannel|ICE failed|no ICE candidates/i.test(reason)
   return (
     <Centered>
